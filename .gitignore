@@ -1,0 +1,12 @@
+# Build outputs
+src/d7/x64/
+src/d7/Dumper-7/
+*.obj
+*.pdb
+*.iobj
+*.ipdb
+*.tlog
+*.recipe
+*.log
+*.vs/
+.vs/
