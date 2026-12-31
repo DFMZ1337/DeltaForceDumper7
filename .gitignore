@@ -12,3 +12,4 @@ src/d7/Dumper-7/
 *.log
 *.vs/
 .vs/
+*.vcxproj.user
