@@ -1,4 +1,6 @@
 # Build outputs
+x64/
+Win32/
 src/d7/x64/
 src/d7/Dumper-7/
 *.obj
