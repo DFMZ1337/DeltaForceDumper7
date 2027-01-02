@@ -1,4 +1,4 @@
-#include <vector>
+﻿#include <vector>
 #include <array>
 #include <unordered_set>
 
@@ -222,6 +222,8 @@ std::string CppGenerator::GenerateMembers(const StructWrapper& Struct, const Mem
 	const int32 SuperTrailingPaddingSize = SuperSize - SuperLastMemberEnd;
 	bool bIsFirstSizedMember = true;
 
+	std::unordered_set<std::string> UsedMemberNames;
+
 	for (const PropertyWrapper& Member : Members.IterateMembers())
 	{
 		AddSpaceBetweenSticAndNormalMembers(Member);
@@ -288,6 +290,22 @@ std::string CppGenerator::GenerateMembers(const StructWrapper& Struct, const Mem
 		 */
 		if (MemberName.empty())
 			MemberName = std::format("Unknown_{:04X}", MemberOffset);
+
+		/* DF: duplicate property names inside one struct (e.g. K2Node temporaries
+		   repeated across functions) would be redefinitions in C++. Make them
+		   unique while keeping the original name readable. Zero-sized comment
+		   members (e.g. FName's ToString hints) all reuse the GNames name and
+		   must not reserve or rename real members. */
+		if (!Member.IsZeroSizedMember() && !UsedMemberNames.insert(MemberName).second)
+		{
+			const std::string BaseName = MemberName;
+			int32 Suffix = 1;
+			do
+			{
+				MemberName = std::format("{}_{}", BaseName, Suffix++);
+			}
+			while (!UsedMemberNames.insert(MemberName).second);
+		}
 
 		if (Member.GetArrayDim() > 1)
 		{
@@ -1094,11 +1112,28 @@ void CppGenerator::GenerateEnum(const EnumWrapper& Enum, StreamType& StructFile)
 
 	int32 NumValues = 0x0;
 	std::string MemberString;
+	std::unordered_set<std::string> UsedMemberNames;
 
 	for (const EnumCollisionInfo& Info : EnumValueIterator)
 	{
 		NumValues++;
-		MemberString += std::format("\t{:{}} = {},\n", Info.GetUniqueName(), 40, Info.GetValue());
+
+		/* The game's UEnum name table can contain duplicate entries (aliases).
+		   Give every enumerator a distinct C++ identifier so the header compiles. */
+		std::string MemberName = Info.GetUniqueName();
+
+		if (!UsedMemberNames.insert(MemberName).second)
+		{
+			const std::string BaseName = MemberName;
+			int32 Suffix = 1;
+
+			do
+			{
+				MemberName = BaseName + "_" + std::to_string(Suffix++);
+			} while (!UsedMemberNames.insert(MemberName).second);
+		}
+
+		MemberString += std::format("\t{:{}} = {},\n", MemberName, 40, Info.GetValue());
 	}
 
 	if (!MemberString.empty()) [[likely]]
@@ -1128,8 +1163,12 @@ std::string CppGenerator::GetStructPrefixedName(const StructWrapper& Struct)
 	if (bIsUnique) [[likely]]
 		return ValidName;
 
-	/* Package::FStructName */
-	return PackageManager::GetName(Struct.GetUnrealStruct().GetPackageIndex()) + "::" + ValidName;
+	/* Package::FStructName. The TRUE / FALSE packages would expand to the Windows
+	   macros and cannot be namespace names, emit the bare (unique) struct name. */
+	const std::string PackageName = PackageManager::GetName(Struct.GetUnrealStruct().GetPackageIndex());
+	if (PackageName == "TRUE" || PackageName == "FALSE")
+		return ValidName;
+	return PackageName + "::" + ValidName;
 }
 
 std::string CppGenerator::GetEnumPrefixedName(const EnumWrapper& Enum)
@@ -1139,8 +1178,11 @@ std::string CppGenerator::GetEnumPrefixedName(const EnumWrapper& Enum)
 	if (bIsUnique) [[likely]]
 		return ValidName;
 
-	/* Package::ESomeEnum */
-	return PackageManager::GetName(Enum.GetUnrealEnum().GetPackageIndex()) + "::" + ValidName;
+	/* Package::ESomeEnum (see GetStructPrefixedName for TRUE/FALSE) */
+	const std::string PackageName = PackageManager::GetName(Enum.GetUnrealEnum().GetPackageIndex());
+	if (PackageName == "TRUE" || PackageName == "FALSE")
+		return ValidName;
+	return PackageName + "::" + ValidName;
 }
 
 std::string CppGenerator::GetEnumUnderlayingType(const EnumWrapper& Enum)
@@ -1602,14 +1644,87 @@ void CppGenerator::GenerateNameCollisionsInl(StreamType& NameCollisionsFile)
 
 	WriteFileHead(NameCollisionsFile, nullptr, EFileType::NameCollisionsInl, "FORWARD DECLARATIONS");
 
-	/* This pass resolves the outer chain and C++ name of every non-unique
-	   struct just to emit cross-package forward declarations, and it faults on
-	   this client's object set. Each package's own _classes.hpp already carries
-	   the full definitions, so an empty NameCollisions.inl only costs us
-	   forward declarations for colliding names. */
+	/* Delta Force: the old pass walked every non-unique struct through
+	   ObjectArray/Outer/C++-name lookups and faulted on this client's synthesized
+	   object table. Rebuild the same forward declarations from the package
+	   managers' own index lists and the name tables populated during Init - no
+	   per-object reflection needed. */
 	if (DF::IsDeltaForce())
 	{
-		DF::Log("[cg] name collisions skipped\n");
+		static constexpr std::array<const char*, 8> UnderlayingTypesBySize = {
+			"int8", "int16", "int32", "int64",
+			"uint8", "uint16", "uint32", "uint64",
+		};
+
+		const StructManager::OverrideMapType& StructInfoMap = StructManager::GetStructInfos();
+		const EnumManager::OverrideMaptType& EnumInfoMap = EnumManager::GetEnumInfos();
+
+		for (PackageInfoHandle Package : PackageManager::IterateOverPackageInfos())
+		{
+			if (Package.IsEmpty())
+				continue;
+
+			const std::string PackageName = Package.GetName();
+
+			if (PackageName.rfind("None", 0) == 0 || PackageName.rfind("N0ne", 0) == 0 || PackageName.rfind("Nome", 0) == 0)
+				continue;
+			if (PackageName == "TRUE" || PackageName == "FALSE")
+				continue;
+
+			std::string ForwardDeclarations;
+			int32 Count = 0;
+
+			auto AddStructDeclaration = [&](int32 Index, bool bIsClass) -> void
+			{
+				const auto It = StructInfoMap.find(Index);
+				if (It == StructInfoMap.end())
+					return;
+
+				const StructInfo& Info = It->second;
+
+				if (StructManager::IsStructNameUnique(Info.Name))
+					return;
+
+				ForwardDeclarations += std::format("\t{} {};\n", bIsClass ? "class" : "struct", StructManager::GetName(Info.Name));
+				Count++;
+			};
+
+			Package.GetSortedStructs().VisitAllNodesWithCallback([&](int32 Index) { AddStructDeclaration(Index, false); });
+			Package.GetSortedClasses().VisitAllNodesWithCallback([&](int32 Index) { AddStructDeclaration(Index, true); });
+
+			for (int32 EnumIndex : Package.GetEnums())
+			{
+				const auto It = EnumInfoMap.find(EnumIndex);
+				if (It == EnumInfoMap.end())
+					continue;
+
+				EnumInfoHandle Handle(It->second);
+				const StringEntry& NameEntry = Handle.GetName();
+
+				if (NameEntry.IsUnique())
+					continue;
+
+				const uint8_t Size = Handle.GetUnderlyingTypeSize();
+				const uint8_t TypeIndex = static_cast<uint8_t>(std::countr_zero(Size)) + (Handle.IsUnderlayingTypeSigned() ? 0 : 4);
+				if (TypeIndex >= UnderlayingTypesBySize.size())
+					continue;
+
+				ForwardDeclarations += std::format("\tenum class {} : {};\n", NameEntry.GetName(), UnderlayingTypesBySize[TypeIndex]);
+				Count++;
+			}
+
+			if (Count == 0)
+				continue;
+
+			ForwardDeclarations.pop_back(); /* drop trailing newline */
+
+			if (Count == 1)
+				NameCollisionsFile << std::format("\nnamespace {} {{ {} }}\n", PackageName, ForwardDeclarations.c_str() + 1);
+			else
+				NameCollisionsFile << std::format("\nnamespace {}\n{{\n{}\n}}\n", PackageName, ForwardDeclarations);
+		}
+
+		DF::Log("[cg] name collisions generated (DF safe path)\n");
 		WriteFileEnd(NameCollisionsFile, EFileType::NameCollisionsInl);
 		return;
 	}
@@ -1774,22 +1889,61 @@ void CppGenerator::GenerateSDKHeader(StreamType& SdkHpp)
 {
 	WriteFileHead(SdkHpp, nullptr, EFileType::SdkHpp, "Includes the entire SDK. Include files directly for faster compilation!");
 
+	std::unordered_set<std::string> IncludedSdkHeaders;
 
-	auto ForEachElementCallback = [&SdkHpp](const PackageManagerIterationParams& OldParams, const PackageManagerIterationParams& NewParams, bool bIsStruct) -> void
+	auto ForEachElementCallback = [&SdkHpp, &IncludedSdkHeaders](const PackageManagerIterationParams& OldParams, const PackageManagerIterationParams& NewParams, bool bIsStruct) -> void
 	{
 		PackageInfoHandle CurrentPackage = PackageManager::GetInfo(NewParams.RequiredPackage);
 
 		const bool bHasClassesFile = CurrentPackage.HasClasses();
 		const bool bHasStructsFile = (CurrentPackage.HasStructs() || CurrentPackage.HasEnums());
 
+		const std::string PackageName = CurrentPackage.GetName();
+
+		/* Delta Force: package slots near the start resolve to the GNames pool's
+		   None placeholders. Generate() skips writing those files, so the umbrella
+		   header must skip them too. IterateDependencies also revisits packages,
+		   so de-duplicate the emitted includes. */
+		if (DF::IsDeltaForce() &&
+			(PackageName.rfind("None", 0) == 0 || PackageName.rfind("N0ne", 0) == 0 || PackageName.rfind("Nome", 0) == 0))
+			return;
+
 		if (bIsStruct && bHasStructsFile)
-			SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n", CurrentPackage.GetName());
+		{
+			const std::string IncludeFile = std::format("SDK/{}_structs.hpp", PackageName);
+			if (IncludedSdkHeaders.insert(IncludeFile).second)
+				SdkHpp << std::format("#include \"{}\"\n", IncludeFile);
+		}
 
 		if (!bIsStruct && bHasClassesFile)
-			SdkHpp << std::format("#include \"SDK/{}_classes.hpp\"\n", CurrentPackage.GetName());
+		{
+			const std::string IncludeFile = std::format("SDK/{}_classes.hpp", PackageName);
+			if (IncludedSdkHeaders.insert(IncludeFile).second)
+				SdkHpp << std::format("#include \"{}\"\n", IncludeFile);
+		}
 	};
 
-	PackageManager::IterateDependencies(ForEachElementCallback);
+	if (DF::IsDeltaForce())
+	{
+		/* Delta Force: the dependency walker yields package classes before the
+		   same package's structs, so the umbrella header pulled in Engine.hpp
+		   style classes while FActorComponentTickFunction & co. were defined
+		   far later. Emit every structs header first, then every classes
+		   header; Includes remain de-duplicated across both passes. */
+		bool bEmitClasses = false;
+		auto FilterCallback = [&ForEachElementCallback, &bEmitClasses](const PackageManagerIterationParams& OldParams, const PackageManagerIterationParams& NewParams, bool bIsStruct) -> void
+		{
+			if (bIsStruct == !bEmitClasses)
+				ForEachElementCallback(OldParams, NewParams, bIsStruct);
+		};
+		PackageManager::IterateDependencies(FilterCallback);
+		bEmitClasses = true;
+		PackageManager::IterateDependencies(FilterCallback);
+	}
+	else
+	{
+		PackageManager::IterateDependencies(ForEachElementCallback);
+	}
 
 	if constexpr (!Settings::CppGenerator::bIncludeParameterStructsInIDA)
 	{
@@ -3571,8 +3725,8 @@ R"({
 		/* constructors */
 		PredefinedFunction{
 			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FRotator(UnderlayingType Pitch = 0, UnderlayingType Yaw = 0, UnderlayingType Roll = 0)", .Body =
-R"(	: Pitch(Pitch), Yaw(Yaw), Roll(Roll)
+			.ReturnType = "constexpr", .NameWithParams = "FRotator(UnderlayingType pitch = 0, UnderlayingType Yaw = 0, UnderlayingType Roll = 0)", .Body =
+R"(	: pitch(pitch), Yaw(Yaw), Roll(Roll)
 {
 })",
 			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
@@ -3580,7 +3734,7 @@ R"(	: Pitch(Pitch), Yaw(Yaw), Roll(Roll)
 		PredefinedFunction{
 			.CustomComment = "",
 			.ReturnType = "constexpr", .NameWithParams = "FRotator(const FRotator& Other)", .Body =
-R"(	: Pitch(Other.Pitch), Yaw(Other.Yaw), Roll(Other.Roll)
+R"(	: pitch(Other.pitch), Yaw(Other.Yaw), Roll(Other.Roll)
 {
 })",
 			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
@@ -3617,7 +3771,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator", .NameWithParams = "operator+(const FRotator& Other)", .Body =
 R"({
-	return { Pitch + Other.Pitch, Yaw + Other.Yaw, Roll + Other.Roll };
+	return { pitch + Other.pitch, Yaw + Other.Yaw, Roll + Other.Roll };
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3625,7 +3779,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator", .NameWithParams = "operator-(const FRotator& Other)", .Body =
 R"({
-	return { Pitch - Other.Pitch, Yaw - Other.Yaw, Roll - Other.Roll };
+	return { pitch - Other.pitch, Yaw - Other.Yaw, Roll - Other.Roll };
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3633,7 +3787,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator", .NameWithParams = "operator*(UnderlayingType Scalar)", .Body =
 R"({
-	return { Pitch * Scalar, Yaw * Scalar, Roll * Scalar };
+	return { pitch * Scalar, Yaw * Scalar, Roll * Scalar };
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3641,7 +3795,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator", .NameWithParams = "operator*(const FRotator& Other)", .Body =
 R"({
-	return { Pitch * Other.Pitch, Yaw * Other.Yaw, Roll * Other.Roll };
+	return { pitch * Other.pitch, Yaw * Other.Yaw, Roll * Other.Roll };
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3652,7 +3806,7 @@ R"({
 	if (Scalar == 0)
 		return *this;
 
-	return { Pitch / Scalar, Yaw / Scalar, Roll / Scalar };
+	return { pitch / Scalar, Yaw / Scalar, Roll / Scalar };
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3660,10 +3814,10 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator", .NameWithParams = "operator/(const FRotator& Other)", .Body =
 R"({
-	if (Other.Pitch == 0 || Other.Yaw == 0 || Other.Roll == 0)
+	if (Other.pitch == 0 || Other.Yaw == 0 || Other.Roll == 0)
 		return *this;
 
-	return { Pitch / Other.Pitch, Yaw / Other.Yaw, Roll / Other.Roll };
+	return { pitch / Other.pitch, Yaw / Other.Yaw, Roll / Other.Roll };
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3671,7 +3825,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "bool", .NameWithParams = "operator==(const FRotator& Other)", .Body =
 R"({
-	return Pitch == Other.Pitch && Yaw == Other.Yaw && Roll == Other.Roll;
+	return pitch == Other.pitch && Yaw == Other.Yaw && Roll == Other.Roll;
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3679,7 +3833,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "bool", .NameWithParams = "operator!=(const FRotator& Other)", .Body =
 R"({
-	return Pitch != Other.Pitch || Yaw != Other.Yaw || Roll != Other.Roll;
+	return pitch != Other.pitch || Yaw != Other.Yaw || Roll != Other.Roll;
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3689,7 +3843,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator&", .NameWithParams = "operator=(const FRotator& other)", .Body =
 R"({
-	Pitch = other.Pitch;
+	pitch = other.pitch;
 	Yaw = other.Yaw;
 	Roll = other.Roll;
 
@@ -3774,7 +3928,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "bool", .NameWithParams = "IsZero()", .Body =
 R"({
-	return ClampAxis(Pitch) == 0 && ClampAxis(Yaw) == 0 && ClampAxis(Roll) == 0;
+	return ClampAxis(pitch) == 0 && ClampAxis(Yaw) == 0 && ClampAxis(Roll) == 0;
 })",
 			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
 		},
@@ -3784,7 +3938,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator&", .NameWithParams = "Normalize()", .Body =
 R"({
-	Pitch = NormalizeAxis(Pitch);
+	pitch = NormalizeAxis(pitch);
 	Yaw = NormalizeAxis(Yaw);
 	Roll = NormalizeAxis(Roll);
 
@@ -3796,7 +3950,7 @@ R"({
 			.CustomComment = "",
 			.ReturnType = "FRotator&", .NameWithParams = "Clamp()", .Body =
 R"({
-	Pitch = ClampAxis(Pitch);
+	pitch = ClampAxis(pitch);
 	Yaw = ClampAxis(Yaw);
 	Roll = ClampAxis(Roll);
 
@@ -3845,12 +3999,16 @@ R"(	: Min(Min), Max(Max), bIsValid(true)
 
 	PredefinedElements& FBox2DPredefs = PredefinedMembers[FBox2D.GetIndex()];
 
+	/* FVector2D is only unique when no other struct shares the name; otherwise the
+	   generated definition lives in its package namespace (e.g. CoreUObject::FVector2D). */
+	const std::string Vector2DPrefixedName = Vector2D ? GetStructPrefixedName(StructWrapper(Vector2D)) : "FVector2D";
+
 	FBox2DPredefs.Functions =
 	{
 		/* constructors */
 		PredefinedFunction{
 			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FBox2D(const FVector2D& Min, const FVector2D& Max)", .Body =
+			.ReturnType = "constexpr", .NameWithParams = std::format("FBox2D(const {}& Min, const {}& Max)", Vector2DPrefixedName, Vector2DPrefixedName), .Body =
 R"(	: Min(Min), Max(Max), bIsValid(true)
 {
 })",
@@ -3858,11 +4016,10 @@ R"(	: Min(Min), Max(Max), bIsValid(true)
 		},
 		PredefinedFunction{
 			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = R"(FBox2D(FVector2D::UnderlayingType MinX = 0, FVector2D::UnderlayingType MinY = 0,
-		FVector2D::UnderlayingType MaxX = 0, FVector2D::UnderlayingType MaxY = 0))",
-			.Body = R"(	: FBox2D(FVector2D(MinX, MinY), FVector2D(MaxX, MaxY))
+			.ReturnType = "constexpr", .NameWithParams = std::format("FBox2D({}::UnderlayingType MinX = 0, {}::UnderlayingType MinY = 0,\n\t\t{}::UnderlayingType MaxX = 0, {}::UnderlayingType MaxY = 0))", Vector2DPrefixedName, Vector2DPrefixedName, Vector2DPrefixedName, Vector2DPrefixedName),
+			.Body = std::format(R"(	: FBox2D({}(MinX, MinY), {}(MaxX, MaxY))
 {
-})",
+})", Vector2DPrefixedName, Vector2DPrefixedName),
 			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
 		},
 		PredefinedFunction{
@@ -4256,10 +4413,11 @@ namespace
 			if (Size == 0)
 				break;
 			const DWORD Prot = Mbi.Protect & 0xFF;
+			// Include read-only private regions: UWorld instances live there.
 			const bool Usable = Mbi.State == MEM_COMMIT && Mbi.Type == MEM_PRIVATE &&
 				(Mbi.Protect & PAGE_GUARD) == 0 &&
-				(Prot == PAGE_READWRITE || Prot == PAGE_WRITECOPY ||
-				 Prot == PAGE_EXECUTE_READWRITE || Prot == PAGE_EXECUTE_WRITECOPY);
+				(Prot == PAGE_READONLY || Prot == PAGE_READWRITE || Prot == PAGE_WRITECOPY ||
+				 Prot == PAGE_EXECUTE_READ || Prot == PAGE_EXECUTE_READWRITE || Prot == PAGE_EXECUTE_WRITECOPY);
 			if (Usable && Size >= 0x1000)
 				DFScanRegion(Base, Size);
 			const uint64_t Next = Base + Size;
@@ -4346,10 +4504,11 @@ namespace
 				for (size_t Off = 0; Off + 8 <= Got; Off += 8)
 				{
 					const uint64_t Val = *reinterpret_cast<const uint64_t*>(Buf.data() + Off);
+					const uint64_t Masked = Val & 0x0000FFFFFFFFFFFFULL;
 					bool Match = false;
 					for (int32_t w = 0; w < NumWorlds; w++)
 					{
-						if (Val == Worlds[w])
+						if (Val == Worlds[w] || Masked == Worlds[w])
 						{
 							Match = true;
 							break;
@@ -4357,7 +4516,7 @@ namespace
 					}
 					if (Match)
 					{
-						GDFRtState.World = reinterpret_cast<void*>(Val);
+						GDFRtState.World = reinterpret_cast<void*>(Masked);
 						break;
 					}
 				}
@@ -4369,16 +4528,29 @@ namespace
 	int32_t DFScoreProcessEvent(const uint8_t* Code, size_t Size, int32_t FlagsOffset)
 	{
 		int32_t Score = 0;
-		for (size_t i = 0; i + 6 <= Size; i++)
+		for (size_t i = 0; i + 10 <= Size; i++)
 		{
 			const uint8_t Op = Code[i];
 			const uint8_t ModRm = Code[i + 1];
-			if ((Op != 0xF6 && Op != 0xF7 && Op != 0x8B) || (ModRm & 0xC0) != 0x80)
+			if ((ModRm & 0xC0) != 0x80 || (ModRm & 0x07) == 4)
 				continue;
 			int32_t Disp = 0;
 			std::memcpy(&Disp, Code + i + 2, sizeof(Disp));
-			if (Disp == FlagsOffset)
-				Score++;
+			if (Disp != FlagsOffset)
+				continue;
+			if (Op == 0xF7 && (ModRm & 0x38) == 0) // test dword ptr [reg+Flags], imm32
+			{
+				uint32_t Imm = 0;
+				std::memcpy(&Imm, Code + i + 6, sizeof(Imm));
+				if (Imm == 0x400u || Imm == 0x4000u)
+					Score += 4;
+				else if ((Imm & 0xFFFFu) != 0)
+					Score += 1;
+			}
+			else if (Op == 0x8B || Op == 0xF6)
+			{
+				Score += 1;
+			}
 		}
 		return Score;
 	}
@@ -4401,35 +4573,57 @@ namespace
 			}
 			if (NumClasses == 0)
 				return;
-			int32_t SlotVotes[33] = { 0 };
-			int32_t SlotBestScore[33] = { 0 };
-			uint64_t SlotFn[33] = { 0 };
+			const int32_t MaxSlot = 0x150;
+			int32_t SlotVotes[0x151] = { 0 };
+			int32_t SlotBestScore[0x151] = { 0 };
+			uint64_t SlotFn[0x151] = { 0 };
+			uint64_t SeenVts[32];
+			int32_t NumSeenVts = 0;
 			for (int32_t c = 0; c < NumClasses; c++)
 			{
 				const uint64_t Vt = DFRead64(ClassAddrs[c]);
 				if (Vt < GDFRtState.ImageBase || Vt >= GDFRtState.ImageEnd)
 					continue;
-				for (int32_t Slot = 4; Slot <= 32; Slot++)
+				bool bSeen = false;
+				for (int32_t s = 0; s < NumSeenVts; s++)
+				{
+					if (SeenVts[s] == Vt) { bSeen = true; break; }
+				}
+				if (bSeen)
+					continue;
+				if (NumSeenVts < 32)
+					SeenVts[NumSeenVts++] = Vt;
+				for (int32_t Slot = 4; Slot <= MaxSlot; Slot++)
 				{
 					const uint64_t Fn = DFRead64(Vt + 8ull * static_cast<uint64_t>(Slot));
 					if (Fn < GDFRtState.ImageBase || Fn >= GDFRtState.ImageEnd)
 						continue;
+					uint64_t RealFn = Fn;
+					uint8_t Head[5] = {};
+					if (DFReadMem(reinterpret_cast<const void*>(Fn), Head, sizeof(Head)) && Head[0] == 0xE9)
+					{
+						int32_t Rel = 0;
+						std::memcpy(&Rel, Head + 1, sizeof(Rel));
+						const uint64_t Target = Fn + 5 + static_cast<int64_t>(Rel);
+						if (Target >= GDFRtState.ImageBase && Target < GDFRtState.ImageEnd)
+							RealFn = Target;
+					}
 					uint8_t Code[0x200];
-					if (!DFReadMem(reinterpret_cast<const void*>(Fn), Code, sizeof(Code)))
+					if (!DFReadMem(reinterpret_cast<const void*>(RealFn), Code, sizeof(Code)))
 						continue;
 					const int32_t Score = DFScoreProcessEvent(Code, sizeof(Code), FlagsOffset);
 					if (Score == 0)
 						continue;
-					SlotVotes[Slot]++;
+					SlotVotes[Slot] += Score;
 					if (Score > SlotBestScore[Slot])
 					{
 						SlotBestScore[Slot] = Score;
-						SlotFn[Slot] = Fn;
+						SlotFn[Slot] = RealFn;
 					}
 				}
 			}
 			int32_t BestSlot = 0;
-			for (int32_t Slot = 4; Slot <= 32; Slot++)
+			for (int32_t Slot = 4; Slot <= MaxSlot; Slot++)
 			{
 				if (SlotVotes[Slot] == 0)
 					continue;
@@ -4520,7 +4714,10 @@ namespace DFRuntime
 		if (GDFRtState.World)
 			return GDFRtState.World;
 		if (Offsets::GWorld != 0)
-			return *reinterpret_cast<void**>(GDFRtState.ImageBase + Offsets::GWorld);
+		{
+			const uint64_t Raw = *reinterpret_cast<uint64_t*>(GDFRtState.ImageBase + Offsets::GWorld);
+			return reinterpret_cast<void*>(Raw & 0x0000FFFFFFFFFFFFULL);
+		}
 		return nullptr;
 	}
 
@@ -5619,8 +5816,8 @@ R"({
 				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
 			},
 			PredefinedMember {
-				.Comment = "Free your allocation with FMemory::Free!",
-				.Type = "static_assert(false, \"FName::ToString causes memory-leak. Read comment above!\")", .Name = NameArrayName, .Offset = 0x0, .Size = 0x4, .ArrayDim = 0x0, .Alignment = 0x4,
+				.Comment = "static_assert removed for standalone SDK builds",
+				.Type = "/* static_assert removed for standalone SDK builds: FName::ToString allocates, free it with FMemory::Free */", .Name = NameArrayName, .Offset = 0x0, .Size = 0x4, .ArrayDim = 0x0, .Alignment = 0x4,
 				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "nullptr"
 			},
 		});

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <map>
 #include <filesystem>
 
 #include "Settings.h"
@@ -778,11 +779,14 @@ namespace DF
 					break;
 
 				const DWORD prot = mbi.Protect & 0xFF;
+				// UWorld and other long-lived objects sit in private regions that
+				// the game marks read-only, so writable-only scanning misses them
+				// (and roughly half of the object table).
 				const bool usable =
 					mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
 					(mbi.Protect & PAGE_GUARD) == 0 &&
-					(prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
-					 prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+					(prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+					 prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
 				if (usable && size >= 0x1000)
 					regions.push_back({ base, size });
 
@@ -873,14 +877,17 @@ namespace DF
 
 							/*
 							 * A real UClass carries its EClassCastFlags at +0xE0 as a
-							 * bit mask. The upper bound must stay wide enough to keep
-							 * the high bits alive: UPackage is EClassCastFlags::Package
-							 * (0x400000000) and AActor is 0x1000000000, so capping at
-							 * 0xFFFFFFFF silently dropped every package object and made
-							 * GetOutermost().GetIndex() return -1 for the entire dump.
+							 * bit mask. Every bit from 0..62 is a legal flag (PlayerController
+							 * is 0x2000000000, Pawn 0x4000000000, SceneComponent 0x8000000000,
+							 * FCellProperty 0x4000000000000000), so do not cap the value:
+							 * only reject words that set bits no EClassCastFlags defines.
+							 * The earlier 0x2000000000 cap dropped every object whose class
+							 * had a high cast flag, which is why UWorld instances never
+							 * showed up and the table held half of the real object count.
 							 */
 							uint64_t clsFlags = 0;
-							if (!Read(cls + 0xE0, &clsFlags, sizeof(clsFlags)) || clsFlags == 0 || clsFlags >= 0x2000000000ull)
+							if (!Read(cls + 0xE0, &clsFlags, sizeof(clsFlags)) || clsFlags == 0 ||
+								(clsFlags & ~0x7F9FFFFFFFFFFFFFULL) != 0)
 								continue;
 
 							const uint32_t nameId = *reinterpret_cast<const uint32_t*>(buf.data() + off + 0x1C);
@@ -1015,8 +1022,9 @@ namespace DF
 			if ((actorFlags & kActorFlag) == 0)
 				continue;
 
-			// EClassCastFlags never sets bits above 2^41 in this engine build
-			if ((classFlags >> 42) != 0 || (actorFlags >> 42) != 0)
+			// only bits defined by EClassCastFlags may be set
+			if ((classFlags & ~0x7F9FFFFFFFFFFFFFULL) != 0 ||
+				(actorFlags & ~0x7F9FFFFFFFFFFFFFULL) != 0)
 				continue;
 
 			Off::UClass::CastFlags = off;
@@ -1031,42 +1039,95 @@ namespace DF
 
 	void ProbeFunctionOffsets()
 	{
-		// UFunction::FunctionFlags is a uint32 whose bits come from the
-		// EFunctionFlags enum. Find a UFunction instance and scan its body.
-		uint64_t sample = 0;
+		// UFunction::FunctionFlags is a uint32 bitmask of EFunctionFlags. Anchor
+		// on stock PlayerController functions whose flag words are known
+		// constants and find the single dword offset that matches all of them.
+		// Same idea as OffsetFinder::FindFunctionFlagsOffset(), but reads our
+		// synthetic object table directly.
+		struct Anchor { const wchar_t* Name; uint32_t Flags; };
+		static const Anchor Anchors[] = {
+			{ L"WasInputKeyJustPressed", 0x54020401u }, // Final|Native|Public|BlueprintCallable|BlueprintPure|Const
+			{ L"ToggleSpeaking",         0x00020600u }, // Exec|Native|Public
+			{ L"SwitchLevel",            0x00020600u },
+			{ L"FOV",                    0x00020600u },
+		};
+
+		std::vector<std::pair<uint64_t, uint32_t>> Infos;
+		bool bHaveWas = false, bHaveToggle = false, bHaveSwitch = false;
 		for (const ObjRec& rec : g_Objects)
 		{
-			std::wstring clsName;
+			std::wstring n;
+			if (!NameW(rec.NameId, n))
+				continue;
+			int32_t Which = -1;
+			if (n == L"WasInputKeyJustPressed") { if (!bHaveWas) Which = 0; }
+			else if (n == L"ToggleSpeaking") { if (!bHaveToggle) Which = 1; }
+			else if ((n == L"SwitchLevel" || n == L"FOV") && !bHaveSwitch) Which = 2;
+			if (Which < 0)
+				continue;
+
 			const uint64_t cls = Rd<uint64_t>(rec.Address + 0x08, 0);
 			if (cls == 0)
 				continue;
-			const uint32_t clsNameId = Rd<uint32_t>(cls + 0x1C, 0);
-			if (clsNameId == 0 || !NameW(clsNameId, clsName))
+			const uint64_t clsFlags = Rd<uint64_t>(cls + 0xE0, 0);
+			if ((clsFlags & 0x80000ull) == 0) // EClassCastFlags::Function
 				continue;
-			if (clsName == L"Function")
-			{
-				sample = rec.Address;
+
+			Infos.push_back({ rec.Address, Anchors[Which].Flags });
+			if (Which == 0) bHaveWas = true;
+			else if (Which == 1) bHaveToggle = true;
+			else bHaveSwitch = true;
+			Log("[probe] UFunction anchor %ls @ 0x%llX", n.c_str(),
+				static_cast<unsigned long long>(rec.Address));
+			if (bHaveWas && bHaveToggle && bHaveSwitch)
 				break;
+		}
+
+		if (Infos.empty())
+		{
+			Log("[probe] no UFunction anchors, keeping FunctionFlags=0x%X", Off::UFunction::FunctionFlags);
+			return;
+		}
+
+		auto FindFlags = [&](uint32_t ExtraBits) -> int32_t
+		{
+			int32_t Highest = 0x28;
+			bool bFound = false;
+			for (int i = 0; i < static_cast<int>(Infos.size()); i++)
+			{
+				for (int32_t j = Highest; j < 0x1A0; j += 4)
+				{
+					const uint32_t v = Rd<uint32_t>(Infos[i].first + j, 0);
+					if (v == (Infos[i].second | ExtraBits))
+					{
+						bFound = true;
+						if (j > Highest)
+						{
+							Highest = j;
+							i = -1; // restart with the first anchor
+						}
+						break;
+					}
+				}
 			}
-		}
+			return bFound ? Highest : -1;
+		};
 
-		if (sample == 0)
+		int32_t off = FindFlags(0);
+		if (off < 0)
+			off = FindFlags(0x2u); // FUNC_RequiredAPI
+		if (off < 0)
 		{
-			Log("[probe] no UFunction sample, keeping defaults");
+			Log("[probe] UFunction::FunctionFlags not matched (%zu anchors), keeping 0x%X",
+				Infos.size(), Off::UFunction::FunctionFlags);
 			return;
 		}
 
-		// Valid EFunctionFlags bits stop around 0x4000; a field whose value
-		// has bits only in that range and is non-zero is our candidate.
-		for (int32_t off = 0x80; off <= 0xC0; off += 4)
-		{
-			const uint32_t v = Rd<uint32_t>(sample + off, 0);
-			if (v == 0 || (v & ~0x0000FFFFu) != 0)
-				continue;
-			Off::UFunction::FunctionFlags = off;
-			Log("[probe] UFunction::FunctionFlags = 0x%X (value 0x%X)", off, v);
-			return;
-		}
+		Off::UFunction::FunctionFlags = off;
+		Log("[probe] UFunction::FunctionFlags = 0x%X (anchors=%zu)", off, Infos.size());
+		for (const auto& F : Infos)
+			Log("[probe]   flags[0x%X] = 0x%X (expected 0x%X)", off,
+				Rd<uint32_t>(F.first + off, 0), F.second);
 	}
 
 	void ProbeEnumOffsets()
@@ -1145,18 +1206,28 @@ namespace DF
 	// ------------------------------------------------------------ SDK probes
 	namespace
 	{
-		struct WorldScan { const std::vector<uint64_t>* Candidates; int32_t Rva; };
-
-		bool FindWorldSlot(uint64_t Start, uint32_t Size, void* User)
+		struct WorldCand
 		{
-			WorldScan* Scan = static_cast<WorldScan*>(User);
-			if (Scan->Rva != 0)
-				return true;
+			uint64_t Addr;
+			bool bCdo;
+		};
+
+		struct WorldTally
+		{
+			const std::vector<WorldCand>* Cands;
+			std::unordered_map<uint64_t, uint64_t> Lookup;          // payload -> world address
+			std::unordered_map<uint64_t, std::vector<int32_t>> Hits; // world -> slot RVAs
+			std::unordered_map<uint64_t, uint64_t> Raw;              // world -> last raw stored qword
+		};
+
+		bool TallyWorldSlots(uint64_t Start, uint32_t Size, void* User)
+		{
+			WorldTally* T = static_cast<WorldTally*>(User);
 
 			const size_t kChunk = 8u << 20;
 			std::vector<uint8_t> Buf(kChunk);
 			const uint64_t End = Start + Size;
-			for (uint64_t p = Start; p < End && Scan->Rva == 0; )
+			for (uint64_t p = Start; p < End; )
 			{
 				const size_t Want = static_cast<size_t>(std::min<uint64_t>(kChunk, End - p));
 				SIZE_T Got = 0;
@@ -1169,16 +1240,16 @@ namespace DF
 				for (size_t Off = 0; Off + 8 <= Got; Off += 8)
 				{
 					const uint64_t Val = *reinterpret_cast<const uint64_t*>(Buf.data() + Off);
-					for (uint64_t Cand : *Scan->Candidates)
-					{
-						if (Val == Cand)
-						{
-							Scan->Rva = static_cast<int32_t>(p + Off - g_ImageBase);
-							break;
-						}
-					}
-					if (Scan->Rva != 0)
-						break;
+					// Global object pointers in this client carry a 16-bit tag in the
+					// upper bits (FEncryptedObjectProperty_), so look up the 48-bit payload.
+					const uint64_t Masked = Val & 0x0000FFFFFFFFFFFFULL;
+					auto It = T->Lookup.find(Masked);
+					if (It == T->Lookup.end())
+						continue;
+					auto& SlotList = T->Hits[It->second];
+					if (SlotList.size() < 8)
+						SlotList.push_back(static_cast<int32_t>(p + Off - g_ImageBase));
+					T->Raw[It->second] = Val;
 				}
 				p += Want;
 			}
@@ -1187,10 +1258,15 @@ namespace DF
 
 		int32_t ProbeGWorld()
 		{
-			std::vector<uint64_t> Worlds;
+			std::vector<WorldCand> Worlds;
+			std::unordered_map<uint64_t, std::wstring> Names;
+
+			// 1) UWorld instances reachable from the object table (normally none:
+			//    the World UClass resolves, but the instances sit in regions the
+			//    object scanner skips).
 			for (const ObjRec& rec : g_Objects)
 			{
-				if (Worlds.size() >= 16)
+				if (Worlds.size() >= 256)
 					break;
 				const uint64_t cls = Rd<uint64_t>(rec.Address + 0x08, 0);
 				if (cls == 0)
@@ -1199,38 +1275,201 @@ namespace DF
 				std::wstring clsName;
 				if (clsNameId == 0 || !NameW(clsNameId, clsName))
 					continue;
-				if (clsName == L"World")
-					Worlds.push_back(rec.Address);
+				if (clsName != L"World")
+					continue;
+				std::wstring Nm;
+				NameW(Rd<uint32_t>(rec.Address + 0x1C, 0), Nm);
+				Names[rec.Address] = Nm;
+				Worlds.push_back(WorldCand{ rec.Address, Nm.compare(0, 9, L"Default__") == 0 });
 			}
+
+			// 2) Fallback: every readable committed mapping, looking for objects whose
+			//    +0x08 class pointer is the World UClass. This also catches instances
+			//    whose class pointer carries upper tag bits or that live in non-private
+			//    mappings (the object table only accepts MEM_PRIVATE regions).
 			if (Worlds.empty())
 			{
-				Log("[probe] no UWorld instances, GWorld stays 0");
-				return 0;
+				const uint64_t WorldClass = FindClassObject(L"World");
+				Log("[probe] UWorld instance scan, World class=0x%llX",
+					static_cast<unsigned long long>(WorldClass));
+				if (WorldClass != 0)
+				{
+					MEMORY_BASIC_INFORMATION mbi = {};
+					uint64_t addr = 0;
+					const size_t kChunk = 8u << 20;
+					std::vector<uint8_t> buf(kChunk);
+					std::unordered_set<uint64_t> Seen;
+					size_t CdoCount = 0;
+					while (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) && Worlds.size() < 1024)
+					{
+						const uint64_t base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+						const uint64_t size = static_cast<uint64_t>(mbi.RegionSize);
+						const DWORD prot = mbi.Protect & 0xFF;
+						const bool readable =
+							mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 &&
+							(prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+							 prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+						if (readable && size >= 0x1000)
+						{
+							for (uint64_t p = base; p + 8 <= base + size && Worlds.size() < 1024; )
+							{
+								const size_t Want = static_cast<size_t>(
+									std::min<uint64_t>(kChunk, base + size - p));
+								SIZE_T Got = 0;
+								if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(p),
+										buf.data(), Want, &Got) && Got >= 8)
+								{
+									for (size_t Off = 0; Off + 8 <= Got; Off += 8)
+									{
+										const uint64_t Val = *reinterpret_cast<const uint64_t*>(buf.data() + Off);
+										if (Val != WorldClass &&
+											(Val & 0x0000FFFFFFFFFFFFULL) != WorldClass)
+											continue;
+										if (p + Off < 0x08)
+											continue;
+										const uint64_t Cand = p + Off - 0x08;
+										if (!Seen.insert(Cand).second)
+											continue;
+										const uint64_t Vt = Rd<uint64_t>(Cand, 0);
+										const uint32_t NameId = Rd<uint32_t>(Cand + 0x1C, 0);
+										std::wstring Nm;
+										if (Vt < g_ImageBase || Vt >= g_ImageBase + g_ImageSize ||
+											NameId == 0 || !NameW(NameId, Nm))
+											continue;
+										const bool bCdo = Nm.compare(0, 9, L"Default__") == 0;
+										if (bCdo)
+										{
+											++CdoCount;
+											continue;
+										}
+										if (Worlds.size() < 24)
+										{
+											Log("[probe] world instance cand=0x%llX cls=0x%llX name=%ls",
+												static_cast<unsigned long long>(Cand),
+												static_cast<unsigned long long>(Val), Nm.c_str());
+										}
+										Names[Cand] = Nm;
+										Worlds.push_back(WorldCand{ Cand, false });
+										if (Worlds.size() >= 1024)
+											break;
+									}
+								}
+								p += Want;
+							}
+						}
+						const uint64_t next = base + size;
+						if (next <= addr)
+							break;
+						addr = next;
+					}
+					Log("[probe] UWorld instances: %zu non-CDO (%zu CDO skipped)",
+						Worlds.size(), CdoCount);
+				}
+				if (Worlds.empty())
+				{
+					Log("[probe] no UWorld instances, GWorld stays 0");
+					return 0;
+				}
 			}
-			WorldScan Scan{ &Worlds, 0 };
-			WalkWritableSections(g_ImageBase, FindWorldSlot, &Scan);
-			if (Scan.Rva == 0)
+
+			// 3) Tally every pointer to each instance inside the writable image data.
+			//    Each live UWorld is pointed at by its PersistentLevel too, while the
+			//    game-global GWorld slot is one additional reference; the CDO world is
+			//    never the active world. Choose the non-CDO instance with the fewest
+			//    global slots (Dumper-7 uses the same uniqueness idea: GWorld is the
+			//    only global holding the active world pointer; a second one may be
+			//    GActiveLogWorld).
+			WorldTally T;
+			T.Cands = &Worlds;
+			for (const WorldCand& C : Worlds)
+				T.Lookup.emplace(C.Addr, C.Addr);
+			WalkWritableSections(g_ImageBase, TallyWorldSlots, &T);
+
+			uint64_t Best = 0;
+			uint64_t BestRaw = 0;
+			size_t BestHits = ~size_t(0);
+			int32_t BestRva = 0;
+			uint32_t Printed = 0;
+			for (const WorldCand& C : Worlds)
 			{
-				Log("[probe] no global UWorld slot found");
+				auto It = T.Hits.find(C.Addr);
+				const size_t Count = It == T.Hits.end() ? 0 : It->second.size();
+				if (Count == 0)
+					continue;
+				const auto NmIt = Names.find(C.Addr);
+				if (Printed < 48)
+				{
+					Log("[probe] world slot cand=0x%llX (%ls) hits=%zu rva0=0x%X raw=0x%llX",
+						static_cast<unsigned long long>(C.Addr),
+						NmIt == Names.end() ? L"" : NmIt->second.c_str(),
+						Count, static_cast<unsigned int>(It->second[0]),
+						static_cast<unsigned long long>(T.Raw[C.Addr]));
+					++Printed;
+				}
+				if (C.bCdo)
+					continue;
+				if (Count < BestHits)
+				{
+					Best = C.Addr;
+					BestRaw = T.Raw[C.Addr];
+					BestHits = Count;
+					BestRva = It->second[0];
+				}
+			}
+			if (Best == 0)
+			{
+				Log("[probe] no global UWorld slot found (%zu instances scanned)", Worlds.size());
 				return 0;
 			}
-			Log("[probe] GWorld = 0x%X (world=0x%llX, %zu candidates)",
-				Scan.Rva, static_cast<unsigned long long>(Worlds.front()), Worlds.size());
-			return Scan.Rva;
+			Log("[probe] GWorld = 0x%X (world=0x%llX hits=%zu raw=0x%llX, %zu instances)",
+				BestRva, static_cast<unsigned long long>(Best), BestHits,
+				static_cast<unsigned long long>(BestRaw), Worlds.size());
+			return BestRva;
 		}
 
 		int32_t ScoreProcessEvent(const uint8_t* Code, size_t Size, int32_t FlagsOffset)
 		{
+			// UObject::ProcessEvent tests UFunction::FunctionFlags with
+			//   F7 /0  test r/m32, imm32   (ModRM mod=10 disp32, /0)
+			//   [reg+FunctionFlags] & FUNC_Native and & FUNC_BlueprintEvent.
+			// Only real flag tests score; plain field loads do not.
 			int32_t Score = 0;
-			for (size_t i = 0; i + 6 <= Size; i++)
+			for (size_t i = 0; i + 10 <= Size; i++)
 			{
-				const uint8_t Op = Code[i];
-				const uint8_t ModRm = Code[i + 1];
-				if ((Op != 0xF6 && Op != 0xF7 && Op != 0x8B) || (ModRm & 0xC0) != 0x80)
+				if (Code[i] != 0xF7)
 					continue;
-				const int32_t Disp = *reinterpret_cast<const int32_t*>(Code + i + 2);
-				if (Disp == FlagsOffset)
-					Score++;
+				const uint8_t ModRm = Code[i + 1];
+				if ((ModRm & 0x38) != 0 || (ModRm & 0x07) == 4) // /0, no SIB
+					continue;
+				const uint8_t Mod = ModRm >> 6;
+				uint32_t Imm = 0;
+				if (Mod == 2)
+				{
+					const int32_t Disp = *reinterpret_cast<const int32_t*>(Code + i + 2);
+					if (Disp != FlagsOffset)
+						continue;
+					Imm = *reinterpret_cast<const uint32_t*>(Code + i + 6);
+				}
+				else if (Mod == 1)
+				{
+					const int8_t Disp = static_cast<int8_t>(Code[i + 2]);
+					if (Disp != FlagsOffset)
+						continue;
+					Imm = *reinterpret_cast<const uint32_t*>(Code + i + 3);
+				}
+				else
+					continue;
+
+				if (Imm == 0x400u)            // FUNC_Native
+					Score += 8;
+				else if (Imm == 0x800u)       // FUNC_Event
+					Score += 6;
+				else if (Imm == 0x8000000u)   // FUNC_BlueprintEvent
+					Score += 6;
+				else if (Imm == 0x8000u)      // FUNC_UbergraphFunction
+					Score += 4;
+				else if (Imm != 0 && (Imm & (Imm - 1)) == 0)
+					Score += 1;               // other single-bit flag test
 			}
 			return Score;
 		}
@@ -1268,26 +1507,54 @@ namespace DF
 			struct Vote { uint64_t Fn; int32_t Slot; int32_t Count; };
 			std::vector<Vote> Votes;
 			const uint64_t ImgEnd = g_ImageBase + g_ImageSize;
+			// Cache per vtable so 500+ UClass instances don't re-read the same
+			// few hundred function bodies over and over.
+			std::vector<std::pair<uint64_t, uint64_t>> SeenVts; // (vtable, 0)
+			std::vector<std::pair<uint64_t, int32_t>> ScoreCache; // (resolved fn, score)
 			for (uint64_t Cls : Classes)
 			{
 				const uint64_t Vt = Rd<uint64_t>(Cls, 0);
 				if (Vt < g_ImageBase || Vt >= ImgEnd)
 					continue;
-				for (int32_t Slot = 4; Slot <= 32; Slot++)
+				bool bSeenVt = false;
+				for (const auto& S : SeenVts)
+					if (S.first == Vt) { bSeenVt = true; break; }
+				if (bSeenVt)
+					continue;
+				SeenVts.push_back({ Vt, 0 });
+				for (int32_t Slot = 4; Slot <= 0x150; Slot++)
 				{
 					const uint64_t Fn = Rd<uint64_t>(Vt + 8ull * Slot, 0);
 					if (Fn < g_ImageBase || Fn >= ImgEnd)
 						continue;
-					uint8_t Code[0x200];
-					if (!Read(Fn, Code, sizeof(Code)))
-						continue;
-					const int32_t Score = ScoreProcessEvent(Code, sizeof(Code), FlagsOff);
+					uint64_t RealFn = Fn;
+					uint8_t Head[5] = {};
+					if (Read(Fn, Head, sizeof(Head)) && Head[0] == 0xE9)
+					{
+						int32_t Rel = 0;
+						std::memcpy(&Rel, Head + 1, sizeof(Rel));
+						const uint64_t Target = Fn + 5 + static_cast<int64_t>(Rel);
+						if (Target >= g_ImageBase && Target < ImgEnd)
+							RealFn = Target;
+					}
+					int32_t Score = 0;
+					bool bCached = false;
+					for (const auto& C : ScoreCache)
+						if (C.first == RealFn) { Score = C.second; bCached = true; break; }
+					if (!bCached)
+					{
+						uint8_t Code[0x200];
+						if (!Read(RealFn, Code, sizeof(Code)))
+							continue;
+						Score = ScoreProcessEvent(Code, sizeof(Code), FlagsOff);
+						ScoreCache.push_back({ RealFn, Score });
+					}
 					if (Score == 0)
 						continue;
 					bool Merged = false;
 					for (Vote& V : Votes)
 					{
-						if (V.Fn == Fn && V.Slot == Slot)
+						if (V.Fn == RealFn && V.Slot == Slot)
 						{
 							V.Count += Score;
 							Merged = true;
@@ -1295,7 +1562,7 @@ namespace DF
 						}
 					}
 					if (!Merged)
-						Votes.push_back({ Fn, Slot, Score });
+						Votes.push_back({ RealFn, Slot, Score });
 				}
 			}
 			if (Votes.empty())
@@ -1303,10 +1570,17 @@ namespace DF
 				Log("[probe] ProcessEvent pattern not found");
 				return 0;
 			}
+			std::sort(Votes.begin(), Votes.end(),
+				[](const Vote& A, const Vote& B) { return A.Count > B.Count; });
 			const Vote* Best = &Votes.front();
-			for (const Vote& V : Votes)
-				if (V.Count > Best->Count)
-					Best = &V;
+			for (size_t i = 0; i < Votes.size() && i < 5; ++i)
+				Log("[probe]   pe vote slot=%d rva=0x%X score=%d",
+					Votes[i].Slot, static_cast<unsigned>(Votes[i].Fn - g_ImageBase), Votes[i].Count);
+			if (Best->Count < 8)
+			{
+				Log("[probe] ProcessEvent match too weak (best score=%d), leaving PEOffset unset", Best->Count);
+				return 0;
+			}
 			OutSlot = Best->Slot;
 			OutFn = Best->Fn;
 			Log("[probe] ProcessEvent slot=%d fn=0x%llX rva=0x%X score=%d (classes=%zu votes=%zu)",
@@ -1315,6 +1589,179 @@ namespace DF
 				Classes.size(), Votes.size());
 			return Best->Count;
 		}
+	}
+
+	// TEMP DIAG: sample one property of every FFieldClass kind and print the
+	// qwords around the subclass payload area plus what each pointer refers to.
+	void DumpFieldClassSamples()
+	{
+		struct FSample { std::wstring Cls; uint64_t P; };
+		std::vector<FSample> Samples;
+		std::map<std::wstring, int32_t> SampleCount;
+		const uint64_t Lo = 0x10000;
+		const uint64_t Hi = 0x00007FFFFFFFFFFFULL;
+
+		for (const ObjRec& rec : g_Objects)
+		{
+			if (Samples.size() >= 48)
+				break;
+
+			uint64_t Field = Rd<uint64_t>(rec.Address + 0x70, 0);
+			for (int32_t g = 0; g < 24 && Field >= Lo && Field <= Hi; ++g)
+			{
+				if (Samples.size() >= 48)
+					break;
+
+				const uint64_t Cls = Rd<uint64_t>(Field + 0x20, 0);
+				if (Cls < Lo || Cls > Hi)
+					break;
+
+				std::wstring cn;
+				if (!NameW(Rd<uint32_t>(Cls, 0), cn) || cn.empty())
+					break;
+
+				int32_t Limit = 1;
+				if (cn == L"BoolProperty") Limit = 5;
+				else if (cn == L"SetProperty") Limit = 3;
+				else if (cn == L"ArrayProperty") Limit = 2;
+				const int32_t Seen = SampleCount[cn];
+				const bool bSeen = Seen >= Limit;
+
+				if (!bSeen)
+				{
+					SampleCount[cn] = Seen + 1;
+					Samples.push_back({ cn, Field });
+					Log("[dl2] %ls cast=0x%llX @0x%llX", cn.c_str(),
+						static_cast<unsigned long long>(Rd<uint64_t>(Cls + 0x10, 0)),
+						static_cast<unsigned long long>(Field));
+
+					for (uint64_t Off = 0x58; Off <= 0x98; Off += 8)
+					{
+						const uint64_t V = Rd<uint64_t>(Field + Off, 0);
+						if (V < Lo || V > Hi)
+							continue;
+
+						const uint64_t Vt = Rd<uint64_t>(V, 0);
+						const bool bImgVt = Vt >= g_ImageBase && Vt < g_ImageBase + g_ImageSize;
+						const uint64_t FC = Rd<uint64_t>(V + 0x20, 0);
+						std::wstring fcn, fnm, ucn, unm;
+						if (FC >= Lo && FC <= Hi)
+							NameW(Rd<uint32_t>(FC, 0), fcn);
+						NameW(Rd<uint32_t>(V + 0x28, 0), fnm);
+						const uint64_t VCls = Rd<uint64_t>(V + 0x08, 0);
+						if (VCls >= Lo && VCls <= Hi)
+							NameW(Rd<uint32_t>(VCls + 0x1C, 0), ucn);
+						NameW(Rd<uint32_t>(V + 0x1C, 0), unm);
+
+						Log("[dl2]   +0x%02llX -> 0x%llX vt=%s field=(%ls %ls) obj=(%ls %ls)",
+							static_cast<unsigned long long>(Off),
+							static_cast<unsigned long long>(V), bImgVt ? "img" : "---",
+							fcn.c_str(), fnm.c_str(), ucn.c_str(), unm.c_str());
+					}
+				}
+
+				Field = Rd<uint64_t>(Field + 0x18, 0);
+			}
+		}
+
+		Log("[dl2] classes sampled=%zu", Samples.size());
+	}
+
+	// TEMP DIAG: dump raw FField chain of one known struct and one known enum to
+	// find the real FProperty subclass payload offsets on this client build.
+	void DumpFieldDiag()
+	{
+		const wchar_t* StructWanted = L"ActorSequenceObjectReference";
+		const wchar_t* EnumWanted = L"EActorSequenceObjectReferenceType";
+		bool bStructDone = false;
+		bool bEnumDone = false;
+
+		for (const ObjRec& rec : g_Objects)
+		{
+			if (bStructDone && bEnumDone)
+				break;
+
+			std::wstring nm;
+			if (!NameW(rec.NameId, nm))
+				continue;
+
+			if (!bStructDone && nm == StructWanted)
+			{
+				bStructDone = true;
+				const uint64_t Size = Rd<uint32_t>(rec.Address + 0x40, 0);
+				uint64_t ChildProps = Rd<uint64_t>(rec.Address + 0x70, 0);
+				Log("[dl] struct %ls @0x%llX class=0x%llX size=0x%X children=0x%llX",
+					nm.c_str(), static_cast<unsigned long long>(rec.Address),
+					static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + 0x08, 0)),
+					static_cast<unsigned int>(Size), static_cast<unsigned long long>(ChildProps));
+
+				uint64_t p = ChildProps;
+				for (int32_t i = 0; i < 8 && p >= 0x10000 && p <= 0x00007FFFFFFFFFFFULL; ++i)
+				{
+					std::wstring pn;
+					NameW(Rd<uint32_t>(p + 0x28, 0), pn);
+					const uint64_t Cls = Rd<uint64_t>(p + 0x20, 0);
+					const uint32_t ClsNameId = Cls ? Rd<uint32_t>(Cls, 0) : 0;
+					std::wstring cn;
+					NameW(ClsNameId, cn);
+					Log("[dl]  f%d @0x%llX name=%ls cls=0x%llX cn=%ls cast=0x%llX",
+						i, static_cast<unsigned long long>(p), pn.c_str(),
+						static_cast<unsigned long long>(Cls), cn.c_str(),
+						static_cast<unsigned long long>(Cls ? Rd<uint64_t>(Cls + 0x10, 0) : 0));
+					for (int32_t Row = 0; Row < 3; ++Row)
+					{
+						const uint64_t Off = 0x00 + Row * 0x40;
+						Log("[dl]    +%02llX: %016llX %016llX %016llX %016llX | %016llX %016llX %016llX %016llX",
+							static_cast<unsigned long long>(Off),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x00, 0)),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x08, 0)),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x10, 0)),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x18, 0)),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x20, 0)),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x28, 0)),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x30, 0)),
+							static_cast<unsigned long long>(Rd<uint64_t>(p + Off + 0x38, 0)));
+					}
+					p = Rd<uint64_t>(p + 0x18, 0);
+				}
+			}
+			else if (!bEnumDone && nm == EnumWanted)
+			{
+				bEnumDone = true;
+				Log("[dl] enum %ls @0x%llX class=0x%llX", nm.c_str(),
+					static_cast<unsigned long long>(rec.Address),
+					static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + 0x08, 0)));
+				for (int32_t Row = 0; Row < 2; ++Row)
+				{
+					const uint64_t Off = 0x38 + Row * 0x40;
+					Log("[dl]    +%02llX: %016llX %016llX %016llX %016llX | %016llX %016llX %016llX %016llX",
+						static_cast<unsigned long long>(Off),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x00, 0)),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x08, 0)),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x10, 0)),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x18, 0)),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x20, 0)),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x28, 0)),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x30, 0)),
+						static_cast<unsigned long long>(Rd<uint64_t>(rec.Address + Off + 0x38, 0)));
+				}
+				const uint64_t NamesPtr = Rd<uint64_t>(rec.Address + 0x40, 0);
+				const int32_t Num = Rd<int32_t>(rec.Address + 0x48, 0);
+				Log("[dl]    names ptr=0x%llX num=%d", static_cast<unsigned long long>(NamesPtr), Num);
+				for (int32_t i = 0; i < 8 && i < Num; ++i)
+				{
+					std::wstring en;
+					NameW(Rd<uint32_t>(NamesPtr + i * 0x10, 0), en);
+					Log("[dl]    pair[%d] %ls = %lld", i, en.c_str(),
+						static_cast<long long>(Rd<int64_t>(NamesPtr + i * 0x10 + 0x08, 0)));
+				}
+			}
+		}
+
+		if (!bStructDone)
+			Log("[dl] struct %ls not found in object table", StructWanted);
+		if (!bEnumDone)
+			Log("[dl] enum %ls not found in object table", EnumWanted);
 	}
 
 	void ProbeInSDKValues()
@@ -1352,6 +1799,9 @@ namespace DF
 		Log("[sdk] GNames=0x%X GWorld=0x%X PEIndex=%d PEOffset=0x%X",
 			Off::InSDK::NameArray::GNames, Off::InSDK::World::GWorld,
 			Off::InSDK::ProcessEvent::PEIndex, Off::InSDK::ProcessEvent::PEOffset);
+
+		DumpFieldDiag();
+		DumpFieldClassSamples();
 	}
 
 	void ApplyOffsets()
@@ -1408,21 +1858,21 @@ namespace DF
 
 		// ---- FProperty ----------------------------------------------------
 		Off::Property::ArrayDim        = 0x38;
-		Off::Property::ElementSize     = 0x3C;
+		Off::Property::ElementSize     = 0x40;   // verified by [dl] memory dump (was 0x3C -> always 1)
 		Off::Property::PropertyFlags   = 0x48;
 		Off::Property::Offset_Internal = 0x54;
 
 		const int32_t kPayload = 0x90;
 		Off::ByteProperty::Enum                 = kPayload;
-		Off::BoolProperty::Base                 = kPayload;
+		Off::BoolProperty::Base                 = 0x89; // [dl2] 0x88:01000101 0x8C:FF -> {1,0,1,0xFF} native bool
 		Off::ObjectProperty::PropertyClass      = kPayload;
-		Off::ClassProperty::MetaClass           = kPayload;
+		Off::ClassProperty::MetaClass           = 0x98; // [dl2] ClassProperty: PropertyClass@0x90, MetaClass@0x98
 		Off::StructProperty::Struct             = kPayload;
 		Off::ArrayProperty::Inner               = kPayload;
-		Off::DelegateProperty::SignatureFunction= kPayload;
+		Off::DelegateProperty::SignatureFunction= 0x88; // [dl2] delegates: SignatureFunction@0x88
 		Off::MapProperty::Base                  = kPayload;
-		Off::SetProperty::ElementProp           = kPayload;
-		Off::EnumProperty::Base                 = kPayload;
+		Off::SetProperty::ElementProp           = 0x88; // [dl2] SetProperty: ElementProp@0x88
+		Off::EnumProperty::Base                 = 0x88; // {UnderlayingProperty@0x88, Enum@0x90}
 		Off::FieldPathProperty::FieldClass      = kPayload;
 		Off::OptionalProperty::ValueProperty    = kPayload;
 
@@ -1456,7 +1906,6 @@ namespace DF
 		Off::InSDK::ObjArray::ChunkSize             = 0x0;
 		Off::InSDK::ObjArray::FUObjectItemSize      = 0x18;
 		Off::InSDK::ObjArray::FUObjectItemInitialOffset = 0x0;
-		Off::InSDK::NameArray::GNames               = 0x0;
 		Off::InSDK::NameArray::FNamePoolBlockOffsetBits = 18;
 		Off::InSDK::NameArray::FNameEntryStride     = 2;
 		// Delta Force's FNamePool has no CurrentChunkCount field: the Blocks
@@ -1472,9 +1921,9 @@ namespace DF
 		Off::InSDK::Name::AppendNameToString        = 0;
 		Off::InSDK::Name::GetNameEntryFromName      = 0;
 		Off::InSDK::Name::FNameSize                 = 0x8;
-		Off::InSDK::ProcessEvent::PEIndex           = 0;
-		Off::InSDK::ProcessEvent::PEOffset          = 0;
-		Off::InSDK::World::GWorld                   = 0;
+		// GNames / GWorld / ProcessEvent are filled by ProbeInSDKValues() before
+		// this runs again from Off::Init(); do not overwrite them here or the
+		// generated Basic.hpp offsets come out as zero.
 		Off::InSDK::Properties::PropertySize        = 0x0;
 		Off::InSDK::Text::TextDatOffset             = 0x0;
 		Off::InSDK::Text::InTextDataStringOffset    = 0x0;

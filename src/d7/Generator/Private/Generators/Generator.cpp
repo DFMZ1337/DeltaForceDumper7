@@ -201,8 +201,14 @@ bool Generator::SetupFolders(std::string& FolderName, fs::path& OutFolder, std::
 	{
 		OutFolder = DumperFolder / FolderName;
 		OutSubFolder = OutFolder / SubfolderName;
-				
-		if (fs::exists(OutFolder))
+
+		/*
+		 * DF: do NOT back up / delete the previous SDK folder.  Wiping ~1800
+		 * generated files takes tens of seconds under the client's file
+		 * monitoring (and was killing the game mid-generation); every file is
+		 * rewritten in place by the generators anyway, so just reuse it.
+		 */
+		if (fs::exists(OutFolder) && !DF::IsDeltaForce())
 		{
 			fs::path Old = OutFolder.generic_string() + "_OLD";
 

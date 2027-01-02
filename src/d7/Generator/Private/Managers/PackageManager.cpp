@@ -178,14 +178,10 @@ namespace PackageManagerUtils
 
 	std::unordered_set<int32> GetDependencies(UEStruct Struct, int32 StructIndex)
 	{
-		static std::atomic<int> DepCalls{ 0 };
-		if (DF::IsDeltaForce() && DepCalls.fetch_add(1) < 3000)
-			DF::Log("[dep] idx=%d\n", StructIndex);
 		std::unordered_set<int32> Dependencies;
 
-		/* Delta Force: walking the FField chain for every struct is what kills the
-		   dump on this build. Emit the SDK first; restore dependency analysis once
-		   the property layout is proven stable. */
+		/* Delta Force: walking the FField chain for every struct stalls the
+		   dump on this build, so skip dependency analysis for now. */
 		if (DF::IsDeltaForce())
 			return Dependencies;
 
@@ -193,19 +189,10 @@ namespace PackageManagerUtils
 
 		std::vector<UEProperty> Props = Struct.GetProperties();
 
-		if (DF::IsDeltaForce() && StructIndex < 8)
-			DF::Log("[dep-a] %d props=%llu\n", StructIndex, static_cast<unsigned long long>(Props.size()));
-
 		for (UEProperty Property : Props)
 		{
-			if (DF::IsDeltaForce() && StructIndex < 8)
-				DF::Log("[dep-p] %d %s\n", StructIndex, Property.GetName().c_str());
-
 			GetPropertyDependency(Property, Dependencies);
 		}
-
-		if (DF::IsDeltaForce() && StructIndex < 8)
-			DF::Log("[dep-b] %d deps=%llu\n", StructIndex, static_cast<unsigned long long>(Dependencies.size()));
 
 		Dependencies.erase(StructIdx);
 

@@ -656,9 +656,17 @@ std::vector<std::pair<FName, int64>> UEEnum::GetNameValuePairs() const
 		std::vector<std::pair<FName, int64>> Ret;
 
 		const uint64_t EnumAddr = reinterpret_cast<uint64_t>(Object);
-		const uint64_t NamesPtr = DF::SafeObjectPtr(EnumAddr + Off::UEnum::Names);
 
-		if (!NamesPtr)
+		/* UEnum::Names points at a heap TArray<TPair<FName,int64>>; its first
+		   qword is an FName index, not a vtable, so SafeObjectPtr always
+		   rejected it and every real enum came out empty. Read the pointer raw
+		   and only sanity check that it is a plausible user-space address. */
+		uint64_t NamesPtr = 0;
+
+		if (!DF::Read(EnumAddr + Off::UEnum::Names, &NamesPtr, sizeof(NamesPtr)))
+			return Ret;
+
+		if (NamesPtr < 0x10000 || NamesPtr > 0x00007FFFFFFFFFFFULL)
 			return Ret;
 
 		int32 NumValues = 0;

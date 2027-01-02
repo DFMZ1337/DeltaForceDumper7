@@ -81,7 +81,18 @@ bool PropertyWrapper::HasPropertyFlags(EPropertyFlags Flags) const
 bool PropertyWrapper::IsBitField() const
 {
     if (bIsUnrealProperty)
-        return Property.IsA(EClassCastFlags::BoolProperty) && !Property.Cast<UEBoolProperty>().IsNativeBool();
+    {
+        if (!Property.IsA(EClassCastFlags::BoolProperty))
+            return false;
+
+        const UEBoolProperty BoolProperty = Property.Cast<UEBoolProperty>();
+
+        /* Delta Force: FBoolProperty's FieldMask can come back as a non-power-of-two
+           value (layout differs from the probed base), in which case GetBitIndex()
+           reports 0xFF. Emit those as plain byte-sized uint8 members instead of
+           generating a `: 255` bitfield that can never compile. */
+        return !BoolProperty.IsNativeBool() && BoolProperty.GetBitIndex() != 0xFF;
+    }
 
     return PredefProperty->bIsBitField;
 }
@@ -346,4 +357,3 @@ bool FunctionWrapper::HasFunctionFlag(EFunctionFlags Flag) const
 {
     return bIsUnrealFunction && Function.HasFlags(Flag);
 }
-
