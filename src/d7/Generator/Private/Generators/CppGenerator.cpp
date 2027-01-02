@@ -1,4 +1,4 @@
-﻿#include <vector>
+#include <vector>
 #include <array>
 #include <unordered_set>
 
@@ -4018,8 +4018,8 @@ R"(	: Min(Min), Max(Max), bIsValid(true)
 			.CustomComment = "",
 			.ReturnType = "constexpr", .NameWithParams = std::format("FBox2D({}::UnderlayingType MinX = 0, {}::UnderlayingType MinY = 0,\n\t\t{}::UnderlayingType MaxX = 0, {}::UnderlayingType MaxY = 0))", Vector2DPrefixedName, Vector2DPrefixedName, Vector2DPrefixedName, Vector2DPrefixedName),
 			.Body = std::format(R"(	: FBox2D({}(MinX, MinY), {}(MaxX, MaxY))
-{
-})", Vector2DPrefixedName, Vector2DPrefixedName),
+{{
+}})", Vector2DPrefixedName, Vector2DPrefixedName),
 			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
 		},
 		PredefinedFunction{

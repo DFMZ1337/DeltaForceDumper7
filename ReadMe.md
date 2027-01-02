@@ -1,10 +1,16 @@
  # 三角洲魔改Dumper7
 作者DFMZ1337 TG@MWPDT
+点个star！
+如果你在咸鱼看到了此项目那你就被圈了！
 
 QQ交流群1064321413
 1136817461
 
 南梁群聊。1125207495
+<div align="center">
+  <img src=".\thisgay.png" width="300">
+  <br>这是gay<br>
+</div>
 
 送你们的元旦礼物 :)
 
@@ -29,26 +35,20 @@ QQ交流群1064321413
 你可以使用醉梦（DrunkenDream）的ReverseSword工具进行注入
 https://github.com/DrunkenDream/ReverseSword/
 可能需要加入他的QQ群聊获取其最新版本。
+注入后等一会出现`[phase] idle`就是完成了
+<div align="center">
+  <img src=".\cmdprint.png" width="700">
+</div>
 
-## 怎么在你的项目使用此dumper导出的sdk？（v1.2）
 
-### 1. 找到导出的文件
-注入成功后，导出结果在游戏 `Win64` 目录（例如 `D:\Delta Force\Delta Force\DeltaForce\Binaries\Win64\DeltaForceSDK`）：
-- `SDK.hpp`：总入口，包含 `SDK/` 下全部头文件（也可只 include 需要的类文件加快编译）
-- `SDK/Basic.hpp`、`SDK/Basic.cpp`：基础结构 + `DFRuntime` 离线运行时（自定位 EXE 基址、FNamePool、GWorld、ProcessEvent，并合成对象表）
-- `SDK/Engine_classes.hpp` 等：各类、结构体、枚举声明
-- `UnrealContainers.hpp`、`UtfN.hpp`、`NameCollisions.inl`、`PropertyFixup.hpp`
-- 同级的 `Mappings/`、`IDAMappings/`、`Dumpspace/`：IDA/ReClass 等用的映射文件
-- 导出日志：`DFDLLDumper.log`（与 SDK 同级的游戏运行目录 / DLL 目录）
+## 怎么在你的项目使用此dumper导出的sdk？
+注入成功后，导出结果在游戏 `Win64` 目录`Delta Force\Delta Force\DeltaForce\Binaries\Win64\DeltaForceSDK`
 
-### 2. 接进自己的项目
-1. 把整个 `DeltaForceSDK` 文件夹拷贝到你的项目里（建议放 `ThirdParty/DeltaForceSDK`）。
-2. VS 项目属性：平台 **x64**、语言标准 **C++20**（`Basic.hpp` 用到 concepts，必须 `/std:c++20`）。
+1. 把整个 `DeltaForceSDK` 文件夹拷贝到你的项目里
 3. 把 `DeltaForceSDK` 目录加入 **包含目录**（这样 `#include "SDK.hpp"` 能解析 `SDK/...`）。
 4. 把 `SDK/Basic.cpp` 加入项目一起编译（`DFRuntime` 的实现在里面；不需要链接 dumper 的 DLL/头文件/任何导出库）。
-5. 把生成的 SDK 编译进自己的 DLL/EXE 注入游戏进程后调用即可；SDK 通过 `GetModuleHandleW(nullptr)` + 内存扫描在游戏进程内自定位，不依赖 dumper 的 DLL。
 
-### 3. 示例
+### 示例
 ```cpp
 #include "SDK.hpp"
 #include <string>
@@ -77,50 +77,31 @@ void Example()
     // ... 例如 UObject::ProcessEvent(Function, Params) 内部会走 DFRuntime
 }
 ```
-说明：
-- `DFRuntime::*` 接口声明在 `SDK/Basic.hpp`，实现在 `SDK/Basic.cpp`；`UObject::GObjects`、`FName::ToString()`、`UWorld::GetWorld()`、生成类里的 `ProcessEvent` 内部都会走 `DFRuntime`，所以只要编译了 `Basic.cpp` 即可离线使用。
-- `Off::InSDK::*` 里是本次导出探到的 RVA/索引，作为运行时的兜底值；运行时探测成功会优先使用探测结果。
-- 不需要导入任何 dumper 的 `.lib`，也不需要 `netbios.dll`/`DFDumperRun.dll` 留在目标进程里。
-- 仅用于 Windows x64 MSVC（C++20）。
 
-### 4. 本次导出实测定位结果（v1.2）
-- EXE 基址：`0x140000000`（`DFRuntime::GetGameImageBase()`）
-- GNames FNamePool：RVA `0x1ECE8700`（绝对地址 `0x15ECE8700`）
-- GWorld 全局槽：RVA `0x1E122428`（指向当前 `UWorld` 实例）
-- ProcessEvent：vtable Index `68`（`0x44`），函数 RVA `0x118BF970`（绝对地址 `0x1518BF970`）
-- 合成对象表：约 24.7 万个对象（随对局内存加载浮动），`UObject::GObjects` 直接指向合成表
-- 关键布局：`UClass::CastFlags = 0xE0`、`UFunction::FunctionFlags = 0xC0`、`UEnum::Names = 0x40`、`FProperty::ElementSize = 0x40`
-- 注入方式：ReverseSword 的 `rip` 方式可成功注入；`hidden`/`apc`/`vmcall`/`hijack` 在受保护进程上会被拦截（不是 DLL 的问题）
 
 ## 更新日志
+2027年1月2日17点更新
+v1.2
+GWorld修复
+ProcessEvent修复
+真实的 GNames / GWorld / ProcessEvent写入SDK
+函数属性偏移修正
+UEnum 名称/值修复
+导出 SDK 可独立编译的生成器修复
+离线运行时（DFRuntime）保留并继续作为默认：生成的 SDK/Basic.hpp + SDK/Basic.cpp 自定位 EXE 基址、FNamePool、GWorld、ProcessEvent 并合成对象表，GObjects 指向合成表，GetImageBaseBody() 返回游戏 EXE 基址；脱离 dumper DLL 即可编译进自己的项目。
 
-### v1.2（2027-01-02）
-- **GWorld 探测已修复并落地**：放宽对象表 `EClassCastFlags` 过滤（不再丢弃带 Actor 标志的类），并补充扫描非私有可读内存收集 `UWorld` 实例；在所有可写节里按引用计数选出真正的 GWorld 全局槽，本轮命中 RVA `0x1E122428`。
-- **ProcessEvent 探测已修复并落地**：先用 `FOV` / `ToggleSpeaking` / `WasInputKeyJustPressed` 三个 UFunction 锚点实测确认 `UFunction::FunctionFlags = 0xC0`，再按 Native 函数的 `[this+0xC0] & 0x400/0x8000` 特征码计票过滤伪函数，本轮命中 vtable slot `68`、RVA `0x118BF970`。
-- **真实的 GNames / GWorld / ProcessEvent 写入 `Off::InSDK`**：`ApplyOffsets()` 不再在初始化阶段清空已探测到的 `GNames`、`GWorld`、`PEIndex`、`PEOffset`，导出的 `Basic.hpp` 中这些值不再是 0。
-- **属性偏移修正**（由内存转储 + 实测校验）：`FProperty::ElementSize = 0x40`、`BoolProperty::Base = 0x89`、`DelegateProperty::SignatureFunction = 0x88`、`SetProperty::ElementProp = 0x88`、`ClassProperty::MetaClass = 0x98`、`EnumProperty::Base = 0x88` 等。
-- **UEnum 名称/值修复**：`UEnum::Names` 改为原生读取（不再被 SafeObjectPtr 的 vtable 校验误判），枚举名与枚举值可正常导出。
-- **导出 SDK 可独立编译的生成器修复**：
-  - 移除 `FName` 预定义成员中会触发 `static_assert(false)` 的占位行；
-  - 无效 bitfield（`FieldMask` 非 2 的幂且非 `0xFF`）按普通 `uint8` 成员生成，避免非法位宽；
-  - `SDK.hpp` 包 include 去重并跳过 `None/N0ne/Nome_*` 占位包，修复 `SDK/None_structs.hpp` 缺失类报错；
-  - `FRotator` 预定义成员统一小写 `pitch`，修复与生成字段名冲突；
-  - `FBox2D` 预定义函数改用实际前缀名（如 `CoreUObject::FVector2D`）；
-  - 枚举值重名自动加后缀，成员名重名同样去重；
-  - Delta Force 上跳过代价过高的依赖分析，避免生成阶段卡死/闪退。
-- **离线运行时（DFRuntime）保留并继续作为默认**：生成的 `SDK/Basic.hpp` + `SDK/Basic.cpp` 自定位 EXE 基址、FNamePool、GWorld、ProcessEvent 并合成对象表，`GObjects` 指向合成表，`GetImageBaseBody()` 返回游戏 EXE 基址；脱离 dumper DLL 即可编译进自己的项目。
-- **说明**：导出时对象表扫描与生成耗时约 2 分钟，期间请勿操作游戏；若长时间卡在生成阶段，优先确认游戏是否已闪退（日志见 `DFDLLDumper.log`）。
 
-### v1.1 / v1.0（2027-01-02）
-- 把生成的 SDK 改成运行时自定位 GNames/GWorld/ProcessEvent，并合成 GObjects 表。
-- FNamePool（GNames）真实定位：优先校验已知槽（RVA `0x1ECE8700`），失败后在窗口及 EXE 可写节扫描校验条目，并按实际 FNameEntry 布局解码。
-- 对象表改为扫描进程私有可写内存按 UObject 特征重建（`BuildObjectTable()`），不再硬编码 GUObjectArray 地址；`UObject::GObjects` 指向合成表。
-- `GetImageBaseBody()` 改为返回游戏 EXE 基址。
-- 控制台输出、文件头注释链接更新；GWorld / ProcessEvent 在 v1.1 中暂未命中（v1.2 已修复）。
+2027年1月2日
+v1.1
+把生成出来的 SDK 改成运行时自定位 GNames/GWorld/ProcessEvent，并合成 GObjects 表
+FNamePool（GNames）真实定位
+对象表改为扫描进程私有可写内存按 UObject 特征重建
+GetImageBaseBody() 改为返回游戏 EXE 基址。
+
 
 # 以下是雅文鉴赏
 <div align="center">
-  <img src=".\deobf.jpg" width="300">
+  <img src=".\deobf.jpg" width="200">
   <img src=".\deobf2.png" width="300">
   <img src=".\deobf3.png" width="300">
 </div>
