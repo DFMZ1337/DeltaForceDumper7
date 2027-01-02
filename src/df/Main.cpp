@@ -36,14 +36,9 @@
 
 namespace
 {
-	// Only this thread's faults are ours. The host game raises SEH exceptions of
-	// its own all the time (ACE, the engine, third-party DRMs); terminating those
-	// threads would take the game down with us.
-	DWORD g_DumperThreadId = 0;
-
 	LONG WINAPI DfVectoredHandler(PEXCEPTION_POINTERS Info)
 	{
-		if (GetCurrentThreadId() != g_DumperThreadId)
+		if (GetCurrentThreadId() != DF::g_DumperThreadId)
 			return EXCEPTION_CONTINUE_SEARCH;
 
 		// A __try/__except guard is live: let SEH unwind and let the guard recover.
@@ -97,7 +92,7 @@ namespace
 
 	DWORD MainThread(HMODULE Module)
 	{
-		g_DumperThreadId = GetCurrentThreadId();
+		DF::g_DumperThreadId = GetCurrentThreadId();
 
 		/* Give the dump a window to talk in: a scrolling trace plus a status line
 		   pinned to the bottom row with live progress. */
@@ -140,12 +135,7 @@ namespace
 		DF::Log("NamePool   : 0x%llX\n", DF::g_Pool);
 		DF::Log("Objects    : %zu\n\n", DF::g_Objects.size());
 
-		std::cerr << "### Delta Force SDK Dumper ###\n";
-		std::cerr << "SDK root  : " << DF::SdkRootPath().string() << "\n";
-		std::cerr << "ImageBase : " << reinterpret_cast<void*>(DF::g_ImageBase) << "\n";
-		std::cerr << "NamePool  : " << reinterpret_cast<void*>(DF::PoolAddress()) << "\n";
-		std::cerr << "Objects   : " << DF::g_Objects.size() << "\n\n";
-		std::cerr.flush();
+		DF::Log("SDK root   : %ws\n", DF::SdkRootPath().c_str());
 
 		Settings::Generator::SDKGenerationPath = DF::SdkRootPath().parent_path().string();
 		CppGenerator::MainFolderName = DF::SdkRootPath().filename().string();
@@ -160,7 +150,6 @@ namespace
 		if (DF::g_PhaseFailed)
 		{
 			DF::Log("[!] init-internal failed; skipping generation\n");
-			std::cerr << "[!] init-internal failed, see DFDLLDumper.log" << std::endl;
 			return 0;
 		}
 
@@ -168,10 +157,9 @@ namespace
 		Settings::Generator::GameName    = "Delta Force";
 		Settings::Generator::GameVersion = "PC";
 
-		std::cerr << "GameName    : " << Settings::Generator::GameName << "\n";
-		std::cerr << "GameVersion : " << Settings::Generator::GameVersion << "\n";
-		std::cerr << "SDK output  : " << DF::SdkRootPath() << "\n\n";
-		std::cerr.flush();
+		DF::Log("GameName    : %s\n", Settings::Generator::GameName.c_str());
+		DF::Log("GameVersion : %s\n", Settings::Generator::GameVersion.c_str());
+		DF::Log("SDK output  : %ws\n", DF::SdkRootPath().c_str());
 
 		DF::SetPhase("generate-cpp");
 		try
@@ -211,8 +199,6 @@ namespace
 		auto DumpFinishTime = std::chrono::high_resolution_clock::now();
 		std::chrono::duration<double, std::milli> DumpTime = DumpFinishTime - DumpStartTime;
 
-		std::cerr << "\nGenerating SDK took (" << DumpTime.count() << "ms)\n";
-		std::cerr.flush();
 		DF::Log("\nSDK written to %ws (%.0f ms)\n", DF::SdkRootPath().c_str(), DumpTime.count());
 		DF::SetPhase("idle");
 
@@ -222,7 +208,7 @@ namespace
 		{
 			if (GetAsyncKeyState(VK_F6) & 1 || Settings::Config::bShouldAutoUnload)
 			{
-				std::cerr.flush();
+				DF::ConsoleShutdown();
 				FreeLibraryAndExitThread(Module, 0);
 			}
 
@@ -244,6 +230,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
 		DF::SetDllDirFromModule(hModule);
 		DF::Log("=== DFDLLDumper attach (module 0x%p) ===\n", hModule);
 		DF::InstallVeh();
+		DF::HealImports(hModule);
 
 		// HIDE_DLL=0 keeps the module visible in the loader list; flip it to 1 once
 		// the dump itself is proven to work inside the target.

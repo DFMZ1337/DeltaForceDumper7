@@ -38,8 +38,12 @@ namespace DF
 
 	/* >0 while a __try/__except guard is live on the dumper thread. The vectored
 	   handler must let those exceptions through so the SEH guard can recover
-	   instead of killing the thread. */
-	extern thread_local int g_GuardDepth;
+	   instead of killing the thread. Plain global: manually mapped DLLs have no
+	   TLS slot, so a thread_local would read the host's TLS data instead. */
+	extern int g_GuardDepth;
+	/* Thread id of the dumper's own worker. Only its faults belong in the log;
+	   the host game raises SEH exceptions on its own threads all the time. */
+	extern DWORD g_DumperThreadId;
 
 	// ---------------------------------------------------------------- paths
 	// Resolved from the module handle of this DLL, so they work no matter what
@@ -55,6 +59,7 @@ namespace DF
 	   give it one: a scrolling trace area plus a status line pinned to the last
 	   visible row, which is where dump progress lives. */
 	void ConsoleInit();
+	void ConsoleShutdown();
 	void ConsoleWrite(const char* Text);
 	void ConsoleStatus(const char* Text);
 
@@ -62,6 +67,10 @@ namespace DF
 	// Logs the faulting rip of every access violation the dumper swallows, so a
 	// SEH-protected bad read still leaves a trace of where it came from.
 	void        InstallVeh();
+	// Re-resolves every slot of this manual-mapped module's import table through
+	// the real GetProcAddress (the injector leaves api-ms-win-* forwarders such
+	// as KERNEL32!InitOnceBeginInitialize pointing at their import-name RVA).
+	void        HealImports(HMODULE SelfModule);
 	// Set before every stage so a crash in the log always names the stage that
 	// died. The vectored handler in Main.cpp writes it out before killing the
 	// dumper thread (the game itself is never brought down).

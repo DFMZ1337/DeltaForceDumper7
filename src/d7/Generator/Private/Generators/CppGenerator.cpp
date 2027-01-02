@@ -1836,7 +1836,7 @@ void CppGenerator::WriteFileHead(StreamType& File, PackageInfoHandle Package, EF
 * by:DFMZ1337
 * BiliBili@DFMZ1337
 * QQqun:1064321413
-* original:https://github.com/Encryqed/Dumper-7
+* https://github.com/DFMZ1337/DeltaForceDumper7
 */
 )";
 
@@ -2853,7 +2853,10 @@ R"({
 		/* non-static inline functions */
 		PredefinedFunction{
 			.CustomComment = "Unreal Function to process all UFunction-calls",
-			.ReturnType = "void", .NameWithParams = "ProcessEvent(class UFunction* Function, void* Parms)", .Body = std::format(
+			.ReturnType = "void", .NameWithParams = "ProcessEvent(class UFunction* Function, void* Parms)", .Body = DF::IsDeltaForce() ? std::format(
+R"({{
+	InSDKUtils::CallGameFunction(reinterpret_cast<void({}*)(const UObject*, class UFunction*, void*)>(DFRuntime::GetProcessEventFunction()), this, Function, Parms);
+}})", Platform::Is32Bit() ? "__thiscall" : "") : std::format(
 R"({{
 	InSDKUtils::CallGameFunction(InSDKUtils::GetVirtualFunction<void({}*)(const UObject*, class UFunction*, void*)>(this, Offsets::ProcessEventIdx), this, Function, Parms);
 }})", Platform::Is32Bit() ? "__thiscall" : ""),
@@ -3043,6 +3046,15 @@ R"({
 		return *reinterpret_cast<UWorld**>(InSDKUtils::GetImageBase() + Offsets::GWorld);
 )";
 
+	std::string GetWorldBodyCode = !Settings::CppGenerator::bForceNoGWorldInSDK ? GetWorldThroughGWorldCode : "";
+	if (DF::IsDeltaForce())
+	{
+		GetWorldBodyCode = R"(
+	if (void* RuntimeWorld = DFRuntime::GetWorld())
+		return reinterpret_cast<UWorld*>(RuntimeWorld);
+)";
+	}
+
 	UWorldPredefs.Functions =
 	{
 		/* static non-inline functions */
@@ -3059,7 +3071,7 @@ std::format(R"({{{}
 	}}
 
 	return nullptr;
-}})", !Settings::CppGenerator::bForceNoGWorldInSDK ?  GetWorldThroughGWorldCode : ""),
+}})", GetWorldBodyCode),
 			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = false
 		},
 	};
@@ -3926,6 +3938,619 @@ void CppGenerator::GenerateBasicFiles(StreamType& BasicHpp, StreamType& BasicCpp
 	WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp, "Basic file containing function-implementations from Basic.hpp", "#include <Windows.h>");
 	DF::Log("[cg] basic: head done\n");
 
+	if (DF::IsDeltaForce())
+	{
+		DF::Log("[cg] basic: injecting DFRuntime\n");
+		BasicHpp << R"DFRT(
+
+#include <cstdint>
+#include <string>
+
+namespace DFRuntime
+{
+	void EnsureInitialized();
+	void* GetNamePool();
+	std::string DecodeEntry(const void* Entry);
+	std::string ResolveName(uint32_t Index, uint32_t Number);
+	void* GetObjectsTable();
+	void* GetWorld();
+	void* GetProcessEventFunction();
+	uint32_t GetProcessEventIndex();
+	uint32_t GetGameImageBase();
+}
+)DFRT";
+		BasicCpp << R"DFRT(
+
+#include <vector>
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+namespace
+{
+	struct DFRtObjectItem
+	{
+		void* Object;
+		uint64_t Pad[2];
+	};
+
+	struct DFRtArrayHeader
+	{
+		DFRtObjectItem* Objects;
+		int32_t NumElements;
+		int32_t MaxElements;
+	};
+
+	struct DFRtState
+	{
+		volatile LONG InitState;
+		uint64_t ImageBase;
+		uint64_t ImageEnd;
+		uint64_t Pool;
+		void* World;
+		void* PEFunction;
+		int32_t PEIndex;
+		DFRtObjectItem* Items;
+		int32_t NumItems;
+		int32_t MaxItems;
+		DFRtArrayHeader Header;
+		uint64_t* ObjectAddrs;
+		int32_t NumAddrs;
+		int32_t MaxAddrs;
+	};
+
+	DFRtState GDFRtState = {};
+
+	bool DFReadMem(const void* Address, void* Out, size_t Size)
+	{
+		if (!Address || !Out || Size == 0)
+			return false;
+		SIZE_T Got = 0;
+		return ReadProcessMemory(GetCurrentProcess(), Address, Out, Size, &Got) != 0 && Got == Size;
+	}
+
+	uint16_t DFRead16(uint64_t Address)
+	{
+		uint16_t V = 0;
+		DFReadMem(reinterpret_cast<const void*>(Address), &V, sizeof(V));
+		return V;
+	}
+
+	uint32_t DFRead32(uint64_t Address)
+	{
+		uint32_t V = 0;
+		DFReadMem(reinterpret_cast<const void*>(Address), &V, sizeof(V));
+		return V;
+	}
+
+	uint64_t DFRead64(uint64_t Address)
+	{
+		uint64_t V = 0;
+		DFReadMem(reinterpret_cast<const void*>(Address), &V, sizeof(V));
+		return V;
+	}
+
+	bool DFCanonical(uint64_t Pointer)
+	{
+		return Pointer >= 0x10000 && Pointer <= 0x00007FFFFFFFFFFFULL;
+	}
+
+	uint8_t DFXorKey(uint32_t Len)
+	{
+		uint32_t k = 0;
+		switch (Len % 9)
+		{
+		case 0:  k = Len + (Len & 0x1F) + 0x80;        break;
+		case 1:  k = Len + (Len ^ 0xDF) + 0x80;        break;
+		case 2:  k = Len + (Len | 0xCF) + 0x80;        break;
+		case 3:  k = 33 * Len + 0x80;                  break;
+		case 4:  k = Len + (Len >> 2) + 0x80;          break;
+		case 5:  k = 3 * (Len - 41);                   break;
+		case 6:  k = Len + ((4 * Len) | 5) + 0x80;     break;
+		case 7:  k = Len + ((Len >> 4) | 7) + 0x80;    break;
+		default: k = Len + (Len ^ 0xC) + 0x80;         break;
+		}
+		return static_cast<uint8_t>((k & 0xFF) | 0x7F);
+	}
+
+	char DFPrintable(uint8_t Ch)
+	{
+		if (Ch >= 0x20 && Ch <= 0x7E)
+			return static_cast<char>(Ch);
+		const uint8_t Alt = static_cast<uint8_t>(Ch ^ 0x80);
+		if (Alt >= 0x20 && Alt <= 0x7E)
+			return static_cast<char>(Alt);
+		return 0;
+	}
+
+	std::string DFDecodeEntryRaw(uint64_t Entry)
+	{
+		uint16_t Hdr = 0;
+		if (!DFReadMem(reinterpret_cast<const void*>(Entry), &Hdr, sizeof(Hdr)))
+			return std::string();
+		const uint32_t Len = static_cast<uint32_t>((Hdr >> 6) & 0x3FF);
+		if (Len == 0 || Len > 64)
+			return std::string();
+		const uint32_t Bytes = (Hdr & 1) ? (Len * 2) : Len;
+		if (Bytes >= 192)
+			return std::string();
+		uint8_t Buf[192] = { 0 };
+		if (!DFReadMem(reinterpret_cast<const void*>(Entry + 2), Buf, Bytes))
+			return std::string();
+		const uint8_t Key = DFXorKey(Len);
+		std::string Out;
+		Out.reserve(Bytes);
+		for (uint32_t i = 0; i < Bytes; i++)
+		{
+			const char Ch = DFPrintable(static_cast<uint8_t>(Buf[i] ^ Key));
+			if (Ch == 0)
+				break;
+			Out.push_back(Ch);
+		}
+		return Out;
+	}
+
+	uint64_t DFImageSize(uint64_t Base)
+	{
+		const uint16_t Dos = DFRead16(Base + 0x3C);
+		if (!Dos)
+			return 0;
+		const uint64_t Nt = Base + Dos;
+		if (DFRead32(Nt) != 0x00004550u)
+			return 0;
+		return DFRead32(Nt + 0x18 + 0x38);
+	}
+
+	bool DFIsNoneEntry(uint64_t Pool)
+	{
+		if (!DFCanonical(Pool))
+			return false;
+		const uint64_t Block0 = DFRead64(Pool + 8);
+		if (!DFCanonical(Block0))
+			return false;
+		return DFDecodeEntryRaw(Block0) == "None";
+	}
+
+	void DFLocatePool()
+	{
+		const uint64_t Base = GDFRtState.ImageBase;
+		static const uint32_t KnownRvas[] = { 0x1ECE8700u, 0x1ECE3C40u, 0x1ECE3640u, 0x1ECE4700u };
+		for (uint32_t Rva : KnownRvas)
+		{
+			const uint64_t Candidate = Base + Rva;
+			if (DFIsNoneEntry(Candidate))
+			{
+				GDFRtState.Pool = Candidate;
+				return;
+			}
+		}
+
+		static const int64_t Windows[] = { 0x10000, 0x80000, 0x400000 };
+		for (int64_t Window : Windows)
+		{
+			for (int64_t Delta = -Window; Delta <= Window; Delta += 8)
+			{
+				const uint64_t Candidate = static_cast<uint64_t>(static_cast<int64_t>(Base) + Delta);
+				if (DFIsNoneEntry(Candidate))
+				{
+					GDFRtState.Pool = Candidate;
+					return;
+				}
+			}
+		}
+
+		const uint16_t Dos = DFRead16(Base + 0x3C);
+		if (!Dos)
+			return;
+		const uint64_t Nt = Base + Dos;
+		const uint16_t NumSections = DFRead16(Nt + 0x06);
+		const uint16_t OptSize = DFRead16(Nt + 0x14);
+		uint64_t Section = Nt + 0x18 + OptSize;
+		const size_t Chunk = 8u << 20;
+		std::vector<uint8_t> Buf(Chunk);
+		for (uint32_t s = 0; s < NumSections && s < 96; s++, Section += 0x28)
+		{
+			const uint32_t VSize = DFRead32(Section + 0x08);
+			const uint32_t Va = DFRead32(Section + 0x0C);
+			const uint32_t Chars = DFRead32(Section + 0x24);
+			if (VSize == 0 || (Chars & 0x80000000u) == 0)
+				continue;
+			const uint64_t Start = Base + Va;
+			const uint64_t End = Start + VSize;
+			for (uint64_t p = Start; p + 16 < End; )
+			{
+				const size_t Want = static_cast<size_t>((End - p) < Chunk ? (End - p) : Chunk);
+				SIZE_T Got = 0;
+				if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(p), Buf.data(), Want, &Got) || Got < 16)
+				{
+					p += Want;
+					continue;
+				}
+				for (size_t Off = 0; Off + 8 <= Got; Off += 8)
+				{
+					const uint64_t Blk = *reinterpret_cast<const uint64_t*>(Buf.data() + Off);
+					if (Blk < 0x10000 || Blk > 0x00007FFFFFFFFFFFULL)
+						continue;
+					const uint16_t Hdr = DFRead16(Blk);
+					const uint32_t Len = static_cast<uint32_t>((Hdr >> 6) & 0x3FF);
+					if (Len < 3 || Len > 200)
+						continue;
+					const uint64_t Candidate = p + Off - 8;
+					if (DFIsNoneEntry(Candidate))
+					{
+						GDFRtState.Pool = Candidate;
+						return;
+					}
+				}
+				p += Want;
+			}
+		}
+	}
+
+	bool DFAddObjectAddr(uint64_t Addr)
+	{
+		if (GDFRtState.NumAddrs == GDFRtState.MaxAddrs)
+		{
+			const int32_t NewMax = GDFRtState.MaxAddrs ? GDFRtState.MaxAddrs * 2 : 0x10000;
+			void* NewPtr = std::realloc(GDFRtState.ObjectAddrs, static_cast<size_t>(NewMax) * sizeof(uint64_t));
+			if (!NewPtr)
+				return false;
+			GDFRtState.ObjectAddrs = static_cast<uint64_t*>(NewPtr);
+			GDFRtState.MaxAddrs = NewMax;
+		}
+		GDFRtState.ObjectAddrs[GDFRtState.NumAddrs++] = Addr;
+		return true;
+	}
+
+	void DFScanRegion(uint64_t Base, uint64_t Size)
+	{
+		const size_t Chunk = 1u << 20;
+		const uint64_t End = Base + Size;
+		const uint64_t ImgBase = GDFRtState.ImageBase;
+		const uint64_t ImgEnd = GDFRtState.ImageEnd;
+		std::vector<uint8_t> Buf(Chunk, 0);
+		for (uint64_t p = Base; p + 0x40 < End; )
+		{
+			const size_t Want = static_cast<size_t>((End - p) < Chunk ? (End - p) : Chunk);
+			SIZE_T Got = 0;
+			if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(p), Buf.data(), Want, &Got) || Got < 0x48)
+			{
+				p += Want;
+				continue;
+			}
+			for (size_t Off = 0; Off + 0x30 <= Got; Off += 8)
+			{
+				const uint64_t Vt = *reinterpret_cast<const uint64_t*>(Buf.data() + Off);
+				if (Vt < ImgBase || Vt >= ImgEnd)
+					continue;
+				const uint64_t Cls = *reinterpret_cast<const uint64_t*>(Buf.data() + Off + 0x08);
+				if (!DFCanonical(Cls))
+					continue;
+				const uint64_t ClsVt = DFRead64(Cls);
+				if (ClsVt < ImgBase || ClsVt >= ImgEnd)
+					continue;
+				const uint64_t ClsFlags = DFRead64(Cls + 0xE0);
+				if (ClsFlags == 0 || ClsFlags >= 0x2000000000ULL)
+					continue;
+				const uint32_t NameId = *reinterpret_cast<const uint32_t*>(Buf.data() + Off + 0x1C);
+				if (NameId == 0 || NameId >= 0x04000000u)
+					continue;
+				const uint64_t Outer = *reinterpret_cast<const uint64_t*>(Buf.data() + Off + 0x10);
+				if (Outer != 0 && !DFCanonical(Outer))
+					continue;
+				DFAddObjectAddr(p + Off);
+			}
+			p += Want;
+		}
+	}
+
+	void DFScanObjects()
+	{
+		uint64_t Addr = 0x10000;
+		const uint64_t MaxAddr = 0x00007FFFFFFF0000ULL;
+		MEMORY_BASIC_INFORMATION Mbi;
+		while (Addr < MaxAddr && VirtualQuery(reinterpret_cast<LPCVOID>(Addr), &Mbi, sizeof(Mbi)))
+		{
+			const uint64_t Base = reinterpret_cast<uint64_t>(Mbi.BaseAddress);
+			const uint64_t Size = static_cast<uint64_t>(Mbi.RegionSize);
+			if (Size == 0)
+				break;
+			const DWORD Prot = Mbi.Protect & 0xFF;
+			const bool Usable = Mbi.State == MEM_COMMIT && Mbi.Type == MEM_PRIVATE &&
+				(Mbi.Protect & PAGE_GUARD) == 0 &&
+				(Prot == PAGE_READWRITE || Prot == PAGE_WRITECOPY ||
+				 Prot == PAGE_EXECUTE_READWRITE || Prot == PAGE_EXECUTE_WRITECOPY);
+			if (Usable && Size >= 0x1000)
+				DFScanRegion(Base, Size);
+			const uint64_t Next = Base + Size;
+			if (Next <= Addr)
+				break;
+			Addr = Next;
+		}
+
+		if (GDFRtState.NumAddrs > 1)
+		{
+			std::sort(GDFRtState.ObjectAddrs, GDFRtState.ObjectAddrs + GDFRtState.NumAddrs);
+			uint64_t* UniqueEnd = std::unique(GDFRtState.ObjectAddrs, GDFRtState.ObjectAddrs + GDFRtState.NumAddrs);
+			GDFRtState.NumAddrs = static_cast<int32_t>(UniqueEnd - GDFRtState.ObjectAddrs);
+		}
+
+		const int32_t Count = GDFRtState.NumAddrs;
+		DFRtObjectItem* Items = static_cast<DFRtObjectItem*>(
+			std::calloc(Count > 0 ? static_cast<size_t>(Count) : 1, sizeof(DFRtObjectItem)));
+		if (Items)
+		{
+			for (int32_t i = 0; i < Count; i++)
+				Items[i].Object = reinterpret_cast<void*>(GDFRtState.ObjectAddrs[i]);
+		}
+		GDFRtState.Items = Items;
+		GDFRtState.NumItems = Count;
+		GDFRtState.Header.Objects = Items;
+		GDFRtState.Header.NumElements = Count;
+		GDFRtState.Header.MaxElements = Count;
+	}
+
+	bool DFClassNameOf(uint64_t Object, std::string& OutName)
+	{
+		const uint64_t Cls = DFRead64(Object + 0x08);
+		if (!DFCanonical(Cls))
+			return false;
+		const uint32_t NameId = DFRead32(Cls + 0x1C);
+		if (NameId == 0 || NameId >= 0x04000000u)
+			return false;
+		OutName = DFRuntime::ResolveName(NameId, 0);
+		return !OutName.empty();
+	}
+
+	void DFFindWorldSlot()
+	{
+		uint64_t Worlds[16];
+		int32_t NumWorlds = 0;
+		for (int32_t i = 0; i < GDFRtState.NumAddrs && NumWorlds < 16; i++)
+		{
+			std::string ClsName;
+			if (!DFClassNameOf(GDFRtState.ObjectAddrs[i], ClsName))
+				continue;
+			if (ClsName == "World")
+				Worlds[NumWorlds++] = GDFRtState.ObjectAddrs[i];
+		}
+		if (NumWorlds == 0)
+			return;
+		const uint16_t Dos = DFRead16(GDFRtState.ImageBase + 0x3C);
+		if (!Dos)
+			return;
+		const uint64_t Nt = GDFRtState.ImageBase + Dos;
+		const uint16_t NumSections = DFRead16(Nt + 0x06);
+		const uint16_t OptSize = DFRead16(Nt + 0x14);
+		uint64_t Section = Nt + 0x18 + OptSize;
+		const size_t Chunk = 8u << 20;
+		std::vector<uint8_t> Buf(Chunk);
+		for (uint32_t s = 0; s < NumSections && s < 96 && !GDFRtState.World; s++, Section += 0x28)
+		{
+			const uint32_t VSize = DFRead32(Section + 0x08);
+			const uint32_t Va = DFRead32(Section + 0x0C);
+			const uint32_t Chars = DFRead32(Section + 0x24);
+			if (VSize == 0 || (Chars & 0x80000000u) == 0)
+				continue;
+			const uint64_t Start = GDFRtState.ImageBase + Va;
+			const uint64_t End = Start + VSize;
+			for (uint64_t p = Start; p + 8 < End && !GDFRtState.World; )
+			{
+				const size_t Want = static_cast<size_t>((End - p) < Chunk ? (End - p) : Chunk);
+				SIZE_T Got = 0;
+				if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(p), Buf.data(), Want, &Got) || Got < 8)
+				{
+					p += Want;
+					continue;
+				}
+				for (size_t Off = 0; Off + 8 <= Got; Off += 8)
+				{
+					const uint64_t Val = *reinterpret_cast<const uint64_t*>(Buf.data() + Off);
+					bool Match = false;
+					for (int32_t w = 0; w < NumWorlds; w++)
+					{
+						if (Val == Worlds[w])
+						{
+							Match = true;
+							break;
+						}
+					}
+					if (Match)
+					{
+						GDFRtState.World = reinterpret_cast<void*>(Val);
+						break;
+					}
+				}
+				p += Want;
+			}
+		}
+	}
+
+	int32_t DFScoreProcessEvent(const uint8_t* Code, size_t Size, int32_t FlagsOffset)
+	{
+		int32_t Score = 0;
+		for (size_t i = 0; i + 6 <= Size; i++)
+		{
+			const uint8_t Op = Code[i];
+			const uint8_t ModRm = Code[i + 1];
+			if ((Op != 0xF6 && Op != 0xF7 && Op != 0x8B) || (ModRm & 0xC0) != 0x80)
+				continue;
+			int32_t Disp = 0;
+			std::memcpy(&Disp, Code + i + 2, sizeof(Disp));
+			if (Disp == FlagsOffset)
+				Score++;
+		}
+		return Score;
+	}
+
+	void DFFindProcessEvent()
+	{
+		static const int32_t FlagOffsets[] = { 0x88, 0x84, 0x8C };
+		for (int32_t FlagsOffset : FlagOffsets)
+		{
+			uint64_t ClassAddrs[512];
+			int32_t NumClasses = 0;
+			for (int32_t i = 0; i < GDFRtState.NumAddrs && NumClasses < 512; i++)
+			{
+				std::string ClsName;
+				if (!DFClassNameOf(GDFRtState.ObjectAddrs[i], ClsName))
+					continue;
+				if (ClsName == "Class" || ClsName == "BlueprintGeneratedClass" ||
+					ClsName == "WidgetBlueprintGeneratedClass" || ClsName == "DynamicClass")
+					ClassAddrs[NumClasses++] = GDFRtState.ObjectAddrs[i];
+			}
+			if (NumClasses == 0)
+				return;
+			int32_t SlotVotes[33] = { 0 };
+			int32_t SlotBestScore[33] = { 0 };
+			uint64_t SlotFn[33] = { 0 };
+			for (int32_t c = 0; c < NumClasses; c++)
+			{
+				const uint64_t Vt = DFRead64(ClassAddrs[c]);
+				if (Vt < GDFRtState.ImageBase || Vt >= GDFRtState.ImageEnd)
+					continue;
+				for (int32_t Slot = 4; Slot <= 32; Slot++)
+				{
+					const uint64_t Fn = DFRead64(Vt + 8ull * static_cast<uint64_t>(Slot));
+					if (Fn < GDFRtState.ImageBase || Fn >= GDFRtState.ImageEnd)
+						continue;
+					uint8_t Code[0x200];
+					if (!DFReadMem(reinterpret_cast<const void*>(Fn), Code, sizeof(Code)))
+						continue;
+					const int32_t Score = DFScoreProcessEvent(Code, sizeof(Code), FlagsOffset);
+					if (Score == 0)
+						continue;
+					SlotVotes[Slot]++;
+					if (Score > SlotBestScore[Slot])
+					{
+						SlotBestScore[Slot] = Score;
+						SlotFn[Slot] = Fn;
+					}
+				}
+			}
+			int32_t BestSlot = 0;
+			for (int32_t Slot = 4; Slot <= 32; Slot++)
+			{
+				if (SlotVotes[Slot] == 0)
+					continue;
+				if (BestSlot == 0 || SlotVotes[Slot] > SlotVotes[BestSlot] ||
+					(SlotVotes[Slot] == SlotVotes[BestSlot] && SlotBestScore[Slot] > SlotBestScore[BestSlot]))
+					BestSlot = Slot;
+			}
+			if (BestSlot > 0)
+			{
+				GDFRtState.PEIndex = BestSlot;
+				GDFRtState.PEFunction = reinterpret_cast<void*>(SlotFn[BestSlot]);
+				return;
+			}
+		}
+	}
+
+	void DFInit()
+	{
+		GDFRtState.ImageBase = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+		const uint64_t Size = DFImageSize(GDFRtState.ImageBase);
+		GDFRtState.ImageEnd = GDFRtState.ImageBase + Size;
+		if (Size == 0)
+			return;
+		DFLocatePool();
+		if (!GDFRtState.Pool)
+			return;
+		DFScanObjects();
+		DFFindWorldSlot();
+		DFFindProcessEvent();
+	}
+}
+
+namespace DFRuntime
+{
+	void EnsureInitialized()
+	{
+		if (GDFRtState.InitState == 2)
+			return;
+		if (InterlockedCompareExchange(&GDFRtState.InitState, 1, 0) != 0)
+		{
+			while (GDFRtState.InitState != 2)
+				Sleep(0);
+			return;
+		}
+		DFInit();
+		GDFRtState.InitState = 2;
+	}
+
+	void* GetNamePool()
+	{
+		EnsureInitialized();
+		return reinterpret_cast<void*>(GDFRtState.Pool);
+	}
+
+	std::string DecodeEntry(const void* Entry)
+	{
+		EnsureInitialized();
+		return DFDecodeEntryRaw(reinterpret_cast<uint64_t>(Entry));
+	}
+
+	std::string ResolveName(uint32_t Index, uint32_t Number)
+	{
+		EnsureInitialized();
+		if (!GDFRtState.Pool)
+			return std::string();
+		const uint32_t Chunk = Index >> 18;
+		const uint32_t Off = Index & 0x3FFFF;
+		if (Chunk >= 0x2000)
+			return std::string();
+		const uint64_t Block = DFRead64(GDFRtState.Pool + 8ull * (static_cast<uint64_t>(Chunk) + 1));
+		if (!DFCanonical(Block))
+			return std::string();
+		std::string Name = DFDecodeEntryRaw(Block + 2ull * Off);
+		if (Number > 0)
+			Name += "_" + std::to_string(Number - 1);
+		return Name;
+	}
+
+	void* GetObjectsTable()
+	{
+		EnsureInitialized();
+		return &GDFRtState.Header;
+	}
+
+	void* GetWorld()
+	{
+		EnsureInitialized();
+		if (GDFRtState.World)
+			return GDFRtState.World;
+		if (Offsets::GWorld != 0)
+			return *reinterpret_cast<void**>(GDFRtState.ImageBase + Offsets::GWorld);
+		return nullptr;
+	}
+
+	void* GetProcessEventFunction()
+	{
+		EnsureInitialized();
+		if (GDFRtState.PEFunction)
+			return GDFRtState.PEFunction;
+		if (Offsets::ProcessEvent != 0)
+			return reinterpret_cast<void*>(GDFRtState.ImageBase + Offsets::ProcessEvent);
+		return nullptr;
+	}
+
+	uint32_t GetProcessEventIndex()
+	{
+		EnsureInitialized();
+		if (GDFRtState.PEIndex > 0)
+			return static_cast<uint32_t>(GDFRtState.PEIndex);
+		return static_cast<uint32_t>(Offsets::ProcessEventIdx);
+	}
+
+	uint32_t GetGameImageBase()
+	{
+		EnsureInitialized();
+		return static_cast<uint32_t>(GDFRtState.ImageBase);
+	}
+}
+)DFRT";
+	}
+
 
 	/* use namespace of UnrealContainers */
 	BasicHpp <<
@@ -4390,7 +5015,7 @@ R"({
 				.CustomComment = "",
 				.ReturnType = "inline class UObject*", .NameWithParams = "GetByIndex(const int32 Index)", .Body =
 R"({
-	if (Index < 0 || Index > NumElements)
+	if (Index < 0 || Index >= NumElements)
 		return nullptr;
 
 	return GetDecrytedObjPtr()[Index].Object;
@@ -4531,8 +5156,9 @@ public:
 private:
 	inline void InitGObjects()
 	{
-		GObjectsAddress = reinterpret_cast<void*>(InSDKUtils::GetImageBase() + Offsets::GObjects);
-	}
+)" << (DF::IsDeltaForce()
+		? "\t\tGObjectsAddress = reinterpret_cast<void*>(DFRuntime::GetObjectsTable());\n"
+		: "\t\tGObjectsAddress = reinterpret_cast<void*>(InSDKUtils::GetImageBase() + Offsets::GObjects);\n") << R"(	}
 
 public:)";
 	if constexpr (Settings::CppGenerator::bAddManualOverrideOptions)
@@ -4834,8 +5460,9 @@ R"({
 			},
 			PredefinedFunction {
 				.CustomComment = "",
-				.ReturnType = "std::string", .NameWithParams = "GetString()", .Body =
-R"({
+				.ReturnType = "std::string", .NameWithParams = "GetString()", .Body = DF::IsDeltaForce() ? R"({
+	return DFRuntime::DecodeEntry(this);
+})" : R"({
 	if (IsWide())
 	{
 		return UtfN::Utf16StringToUtf8String<std::string>(Name.WideName, Header.Len);
@@ -5099,6 +5726,13 @@ R"({
 	{
 		GetRawStringBody = Off::InSDK::Name::bIsAppendStringInlinedAndUsed ? GetRawStringWithInlinedAppendString : GetRawStringWithAppendString;
 	}
+	if (DF::IsDeltaForce())
+	{
+		GetRawStringBody = R"({
+	return DFRuntime::ResolveName(static_cast<uint32_t>(GetDisplayIndex()), static_cast<uint32_t>(Number));
+}
+)";
+	}
 
 	std::string GetNameEntryInitializationCode;
 
@@ -5156,7 +5790,9 @@ Settings::Internal::bUseCasePreservingName ? ", DisplayIndex(DisplayIndex)" : ""
 		PredefinedFunction {
 			.CustomComment = "",
 			.ReturnType = "void", .NameWithParams = "InitInternal()", .Body =
-std::format(R"({{
+DF::IsDeltaForce() ? std::format(R"({{
+	{0} = reinterpret_cast<{1}>(DFRuntime::GetNamePool());
+}})", NameArrayName, NameArrayType) : std::format(R"({{
 	{0} = {2}reinterpret_cast<{1}{2}>(InSDKUtils::GetImageBase() + Offsets::{0});{3}
 }})", NameArrayName, NameArrayType, (Off::InSDK::Name::AppendNameToString == 0 && !Settings::Internal::bUseNamePool ? "*" : ""), GetNameEntryInitializationCode),
 			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
