@@ -29,9 +29,11 @@ namespace DF
 	uint64_t g_Pool      = 0;
 	bool     bReady      = false;
 	bool     g_PhaseFailed = false;
-	// thread_local: the SEH guard only ever protects the calling thread, and
-	// an interlocked counter here dominated the dump's alignment pass.
-	thread_local int g_GuardDepth = 0;
+	// Plain global instead of thread_local: the DLL is manual-mapped and has no
+	// TLS slot, so a thread_local access would hit the host exe's TLS data.
+	// Only the dumper thread touches this counter.
+	int      g_GuardDepth = 0;
+	DWORD    g_DumperThreadId = 0;
 	bool     bVerbose    = true;
 
 	std::vector<ObjRec> g_Objects;
@@ -181,7 +183,7 @@ namespace DF
 		 */
 		static const char* const kHotPrefixes[] =
 		{
-			"[dep", "[em-e]", "[cyc]", "[oe]",
+			"[dep", "[em-e]", "[cyc]",
 			"[sm] enter", "[sm] collect ", "[sm] sizes ",
 			"[cg] cls ", "[cg] stage ", "[cg] fn ",
 			"[pkg] %llu objects", "[pkg] package map limit", "[pkg] scan #",
@@ -227,42 +229,75 @@ namespace DF
 	namespace
 	{
 		HANDLE g_hConsole = INVALID_HANDLE_VALUE;
+		bool   g_bOwnConsole = false;
 	}
 
 	void ConsoleInit()
 	{
-		if (g_hConsole != INVALID_HANDLE_VALUE)
-			return;
-
-		if (!AllocConsole())
+		/* Pop a real console window for the injected dumper so the trace is
+		   visible live. Only our own WriteConsole path touches g_hConsole; the
+		   game's stdio (engine logging) is left alone so it does not flood the
+		   window. The window belongs to the host process, so ConsoleShutdown()
+		   detaches it before the image is unloaded. */
+		if (GetConsoleWindow() == nullptr)
 		{
-			/* The process already owns a console - an earlier dumper instance in
-			   this same game process created one and its window is still up. Reuse
-			   it instead of silently losing all progress output. */
-			HANDLE Existing = GetStdHandle(STD_OUTPUT_HANDLE);
-			if (Existing != INVALID_HANDLE_VALUE && Existing != nullptr)
-				g_hConsole = Existing;
+			if (AllocConsole())
+				g_bOwnConsole = true;
+		}
+
+		if (GetConsoleWindow() == nullptr)
+		{
+			g_hConsole = INVALID_HANDLE_VALUE;
 			return;
 		}
 
 		SetConsoleTitleW(L"Delta Force SDK Dumper");
 
-		FILE* Dummy = nullptr;
-		freopen_s(&Dummy, "CONOUT$", "w", stdout);
-		freopen_s(&Dummy, "CONOUT$", "w", stderr);
-		freopen_s(&Dummy, "CONIN$", "r", stdin);
+		/* No QuickEdit: a stray click on the window would freeze every thread
+		   of the host process (including the game) until Enter is pressed. */
+		HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+		DWORD InMode = 0;
+		if (hIn != nullptr && hIn != INVALID_HANDLE_VALUE && GetConsoleMode(hIn, &InMode))
+		{
+			InMode &= ~ENABLE_QUICK_EDIT_MODE;
+			InMode |= ENABLE_EXTENDED_FLAGS;
+			SetConsoleMode(hIn, InMode);
+		}
 
-		g_hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
-		if (g_hConsole == INVALID_HANDLE_VALUE || g_hConsole == nullptr)
+		g_hConsole = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+		if (g_hConsole == INVALID_HANDLE_VALUE)
 			return;
 
-		/* A tall scrollback keeps the trace from rotating away while the bottom
-		   status line is being rewritten in place. */
-		CONSOLE_SCREEN_BUFFER_INFO Info{};
-		if (GetConsoleScreenBufferInfo(g_hConsole, &Info))
+		/* 120 columns, 35 visible rows over a 4000-row scrollback buffer. */
+		SMALL_RECT Window{ 0, 0, 119, 34 };
+		SetConsoleWindowInfo(g_hConsole, TRUE, &Window);
+		COORD BufferSize{ 120, 4000 };
+		SetConsoleScreenBufferSize(g_hConsole, BufferSize);
+		SetConsoleOutputCP(CP_UTF8);
+
+		if (g_bOwnConsole)
 		{
-			COORD Size{ Info.dwSize.X, 3000 };
-			SetConsoleScreenBufferSize(g_hConsole, Size);
+			HWND hwnd = GetConsoleWindow();
+			if (hwnd != nullptr)
+			{
+				ShowWindow(hwnd, SW_SHOW);
+				SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+			}
+		}
+	}
+
+	void ConsoleShutdown()
+	{
+		if (g_hConsole != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(g_hConsole);
+			g_hConsole = INVALID_HANDLE_VALUE;
+		}
+		if (g_bOwnConsole)
+		{
+			FreeConsole();
+			g_bOwnConsole = false;
 		}
 	}
 
@@ -328,6 +363,12 @@ namespace DF
 				return EXCEPTION_CONTINUE_SEARCH;
 
 			if (Info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+				return EXCEPTION_CONTINUE_SEARCH;
+
+			// Exceptions raised by the game's own threads (ACE and the engine
+			// use SEH for control flow) are not ours; never write them into the
+			// dumper log.
+			if (GetCurrentThreadId() != g_DumperThreadId)
 				return EXCEPTION_CONTINUE_SEARCH;
 
 			// A protected read is already recovering from this one; logging it
@@ -1101,6 +1142,218 @@ namespace DF
 		Log("[probe] UEnum::Names not found, keeping 0x40");
 	}
 
+	// ------------------------------------------------------------ SDK probes
+	namespace
+	{
+		struct WorldScan { const std::vector<uint64_t>* Candidates; int32_t Rva; };
+
+		bool FindWorldSlot(uint64_t Start, uint32_t Size, void* User)
+		{
+			WorldScan* Scan = static_cast<WorldScan*>(User);
+			if (Scan->Rva != 0)
+				return true;
+
+			const size_t kChunk = 8u << 20;
+			std::vector<uint8_t> Buf(kChunk);
+			const uint64_t End = Start + Size;
+			for (uint64_t p = Start; p < End && Scan->Rva == 0; )
+			{
+				const size_t Want = static_cast<size_t>(std::min<uint64_t>(kChunk, End - p));
+				SIZE_T Got = 0;
+				if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(p),
+						Buf.data(), Want, &Got) || Got < 8)
+				{
+					p += Want;
+					continue;
+				}
+				for (size_t Off = 0; Off + 8 <= Got; Off += 8)
+				{
+					const uint64_t Val = *reinterpret_cast<const uint64_t*>(Buf.data() + Off);
+					for (uint64_t Cand : *Scan->Candidates)
+					{
+						if (Val == Cand)
+						{
+							Scan->Rva = static_cast<int32_t>(p + Off - g_ImageBase);
+							break;
+						}
+					}
+					if (Scan->Rva != 0)
+						break;
+				}
+				p += Want;
+			}
+			return true;
+		}
+
+		int32_t ProbeGWorld()
+		{
+			std::vector<uint64_t> Worlds;
+			for (const ObjRec& rec : g_Objects)
+			{
+				if (Worlds.size() >= 16)
+					break;
+				const uint64_t cls = Rd<uint64_t>(rec.Address + 0x08, 0);
+				if (cls == 0)
+					continue;
+				const uint32_t clsNameId = Rd<uint32_t>(cls + 0x1C, 0);
+				std::wstring clsName;
+				if (clsNameId == 0 || !NameW(clsNameId, clsName))
+					continue;
+				if (clsName == L"World")
+					Worlds.push_back(rec.Address);
+			}
+			if (Worlds.empty())
+			{
+				Log("[probe] no UWorld instances, GWorld stays 0");
+				return 0;
+			}
+			WorldScan Scan{ &Worlds, 0 };
+			WalkWritableSections(g_ImageBase, FindWorldSlot, &Scan);
+			if (Scan.Rva == 0)
+			{
+				Log("[probe] no global UWorld slot found");
+				return 0;
+			}
+			Log("[probe] GWorld = 0x%X (world=0x%llX, %zu candidates)",
+				Scan.Rva, static_cast<unsigned long long>(Worlds.front()), Worlds.size());
+			return Scan.Rva;
+		}
+
+		int32_t ScoreProcessEvent(const uint8_t* Code, size_t Size, int32_t FlagsOffset)
+		{
+			int32_t Score = 0;
+			for (size_t i = 0; i + 6 <= Size; i++)
+			{
+				const uint8_t Op = Code[i];
+				const uint8_t ModRm = Code[i + 1];
+				if ((Op != 0xF6 && Op != 0xF7 && Op != 0x8B) || (ModRm & 0xC0) != 0x80)
+					continue;
+				const int32_t Disp = *reinterpret_cast<const int32_t*>(Code + i + 2);
+				if (Disp == FlagsOffset)
+					Score++;
+			}
+			return Score;
+		}
+
+		int32_t ProbeProcessEvent(int32_t& OutSlot, uint64_t& OutFn)
+		{
+			OutSlot = 0;
+			OutFn = 0;
+			const int32_t FlagsOff = Off::UFunction::FunctionFlags;
+			if (FlagsOff <= 0)
+				return 0;
+
+			std::vector<uint64_t> Classes;
+			for (const ObjRec& rec : g_Objects)
+			{
+				if (Classes.size() >= 512)
+					break;
+				const uint64_t cls = Rd<uint64_t>(rec.Address + 0x08, 0);
+				if (cls == 0)
+					continue;
+				const uint32_t clsNameId = Rd<uint32_t>(cls + 0x1C, 0);
+				std::wstring clsName;
+				if (clsNameId == 0 || !NameW(clsNameId, clsName))
+					continue;
+				if (clsName == L"Class" || clsName == L"BlueprintGeneratedClass" ||
+					clsName == L"WidgetBlueprintGeneratedClass" || clsName == L"DynamicClass")
+					Classes.push_back(rec.Address);
+			}
+			if (Classes.empty())
+			{
+				Log("[probe] no UClass objects for ProcessEvent scan");
+				return 0;
+			}
+
+			struct Vote { uint64_t Fn; int32_t Slot; int32_t Count; };
+			std::vector<Vote> Votes;
+			const uint64_t ImgEnd = g_ImageBase + g_ImageSize;
+			for (uint64_t Cls : Classes)
+			{
+				const uint64_t Vt = Rd<uint64_t>(Cls, 0);
+				if (Vt < g_ImageBase || Vt >= ImgEnd)
+					continue;
+				for (int32_t Slot = 4; Slot <= 32; Slot++)
+				{
+					const uint64_t Fn = Rd<uint64_t>(Vt + 8ull * Slot, 0);
+					if (Fn < g_ImageBase || Fn >= ImgEnd)
+						continue;
+					uint8_t Code[0x200];
+					if (!Read(Fn, Code, sizeof(Code)))
+						continue;
+					const int32_t Score = ScoreProcessEvent(Code, sizeof(Code), FlagsOff);
+					if (Score == 0)
+						continue;
+					bool Merged = false;
+					for (Vote& V : Votes)
+					{
+						if (V.Fn == Fn && V.Slot == Slot)
+						{
+							V.Count += Score;
+							Merged = true;
+							break;
+						}
+					}
+					if (!Merged)
+						Votes.push_back({ Fn, Slot, Score });
+				}
+			}
+			if (Votes.empty())
+			{
+				Log("[probe] ProcessEvent pattern not found");
+				return 0;
+			}
+			const Vote* Best = &Votes.front();
+			for (const Vote& V : Votes)
+				if (V.Count > Best->Count)
+					Best = &V;
+			OutSlot = Best->Slot;
+			OutFn = Best->Fn;
+			Log("[probe] ProcessEvent slot=%d fn=0x%llX rva=0x%X score=%d (classes=%zu votes=%zu)",
+				Best->Slot, static_cast<unsigned long long>(Best->Fn),
+				static_cast<unsigned>(Best->Fn - g_ImageBase), Best->Count,
+				Classes.size(), Votes.size());
+			return Best->Count;
+		}
+	}
+
+	void ProbeInSDKValues()
+	{
+		int32_t PoolRva = 0;
+		if (g_Pool >= g_ImageBase && g_Pool < g_ImageBase + g_ImageSize)
+		{
+			PoolRva = static_cast<int32>(g_Pool - g_ImageBase);
+			Off::InSDK::NameArray::GNames = PoolRva;
+			Off::InSDK::NameArray::FNamePoolBlockOffsetBits = 18;
+			Off::InSDK::NameArray::FNameEntryStride = 2;
+			Off::NameArray::MaxChunkIndex = 0x0;
+			Off::NameArray::ByteCursor = 0x4;
+			Off::NameArray::ChunksStart = 0x8;
+			Off::NameArray::NumElements = 0x8;
+		}
+		Off::InSDK::Name::bIsUsingAppendStringOverToString = false;
+		Off::InSDK::Name::bIsAppendStringInlinedAndUsed = false;
+		Off::InSDK::Name::AppendNameToString = 0;
+		Off::InSDK::Name::GetNameEntryFromName = 0;
+		Off::InSDK::Name::FNameSize = 0x8;
+
+		const int32_t GWorldRva = ProbeGWorld();
+		if (GWorldRva != 0)
+			Off::InSDK::World::GWorld = GWorldRva;
+
+		int32_t Slot = 0;
+		uint64_t Fn = 0;
+		if (ProbeProcessEvent(Slot, Fn) > 0 && Slot > 0)
+		{
+			Off::InSDK::ProcessEvent::PEIndex = Slot;
+			Off::InSDK::ProcessEvent::PEOffset = static_cast<int32>(Fn - g_ImageBase);
+		}
+
+		Log("[sdk] GNames=0x%X GWorld=0x%X PEIndex=%d PEOffset=0x%X",
+			Off::InSDK::NameArray::GNames, Off::InSDK::World::GWorld,
+			Off::InSDK::ProcessEvent::PEIndex, Off::InSDK::ProcessEvent::PEOffset);
+	}
+
 	void ApplyOffsets()
 	{
 		// ---- UObject ------------------------------------------------------
@@ -1191,23 +1444,29 @@ namespace DF
 		Off::FUObjectArray::ChunkedFixedLayout = FChunkedFixedUObjectArrayLayout{};
 
 		// ---- InSDK values (baked into the generated SDK) ------------------
-		// The SDK's 'GetImageBase()' is emitted for THIS module (the dumper DLL), so
-		// GObjects points at our in-module fake object array; every value below is an
-		// offset relative to the DLL image base. Linking a generated SDK into a client
-		// without this DLL loaded will dereference null, same as an all-zero table.
-		const uint64_t SelfBase = reinterpret_cast<uint64_t>(&__ImageBase);
-		Off::InSDK::ObjArray::GObjects              = static_cast<int32>(reinterpret_cast<uint64_t>(g_FakeObjArray) - SelfBase);
+		// Probed by ProbeInSDKValues() once the object table is available. All
+		// values are RVAs inside the game EXE, because the generated SDK resolves
+		// its image base with GetModuleHandleW(nullptr).
+		// GNames: real FNamePool inside the game image.
+		// GWorld: real global UWorld* slot inside a writable image section.
+		// ProcessEvent: real UObject vtable slot / function RVA.
+		// GObjects: no usable upstream array exists on this client, so the
+		// generated SDK rebuilds a synthetic table at runtime (DFRuntime).
+		Off::InSDK::ObjArray::GObjects              = 0x0;
 		Off::InSDK::ObjArray::ChunkSize             = 0x0;
 		Off::InSDK::ObjArray::FUObjectItemSize      = 0x18;
 		Off::InSDK::ObjArray::FUObjectItemInitialOffset = 0x0;
-		// GNames: our fake array lives in THIS module, but the real FName pool lives in
-		// the game image, so a single int32 image-relative offset cannot express both.
-		// GNames stays 0; FName::ToString / AppendString based paths are therefore dead,
-		// while GObjects-driven paths (StaticClass/GetDefaultObj/GetClass/GetClass chain)
-		// work. Use the reference FName implementation from DFL if you need names.
 		Off::InSDK::NameArray::GNames               = 0x0;
-		Off::InSDK::NameArray::FNamePoolBlockOffsetBits = 0;
-		Off::InSDK::NameArray::FNameEntryStride     = 0;
+		Off::InSDK::NameArray::FNamePoolBlockOffsetBits = 18;
+		Off::InSDK::NameArray::FNameEntryStride     = 2;
+		// Delta Force's FNamePool has no CurrentChunkCount field: the Blocks
+		// pointer array starts right after {uint32 CurrentBlock, uint32
+		// CurrentByteCursor} at +0x8. The generated FNamePool struct and the
+		// dump helpers both read Blocks from this offset.
+		Off::NameArray::MaxChunkIndex = 0x0;
+		Off::NameArray::ByteCursor    = 0x4;
+		Off::NameArray::ChunksStart   = 0x8;
+		Off::NameArray::NumElements   = 0x8;
 		Off::InSDK::Name::bIsUsingAppendStringOverToString = false;
 		Off::InSDK::Name::bIsAppendStringInlinedAndUsed    = false;
 		Off::InSDK::Name::AppendNameToString        = 0;
@@ -1223,6 +1482,13 @@ namespace DF
 		Off::InSDK::ULevel::Actors                  = 0;
 		Off::InSDK::UDataTable::RowMap              = 0;
 		Off::InSDK::Find::FindFunctionCheckedOffset = -1;
+
+		// The generated FName must take the FNamePool branch (no AppendString /
+		// GetNameEntryFromName). Without this the SDK picks the legacy
+		// TNameEntryArray layout and every name resolves to garbage.
+		Settings::Internal::bUseNamePool = true;
+		Settings::Internal::bUseCasePreservingName = false;
+		Settings::Internal::bUseOutlineNumberName = false;
 
 		Log("[offset] Delta Force layout applied");
 	}
@@ -1270,6 +1536,7 @@ namespace DF
 		ProbeClassOffsets();
 		ProbeFunctionOffsets();
 		ProbeEnumOffsets();
+		ProbeInSDKValues();
 
 		// Publish the synthetic FUObjectArray header now that the counts are
 		// final; ObjectArray reads Num()/Max() straight out of these fields.
@@ -1292,17 +1559,10 @@ namespace DF
 		// This DLL is built for one client only. The exported switch exists so
 		// that a future port can gate the adaptation layer without recompiling
 		// the whole engine layer.
-		static const bool value = []() -> bool
-		{
-			const HMODULE exe = GetModuleHandleW(nullptr);
-			if (!exe)
-				return false;
-			wchar_t path[MAX_PATH] = { 0 };
-			if (GetModuleFileNameW(exe, path, MAX_PATH) == 0)
-				return false;
-			return true;
-		}();
-		return value;
+		// No function-local static here: magic statics rely on the TLS epoch of
+		// the module, which is never initialised when the DLL is manual-mapped
+		// (the guard comparison then skips the initializer and the value stays 0).
+		return true;
 	}
 
 	uint64_t PoolAddress()
@@ -1389,34 +1649,321 @@ namespace DF
 		return Value;
 	}
 
-	// The generated SDK's 'uintptr_t InSDKUtils::GetImageBase()' body. Every offset
-	// baked into Off::InSDK is relative to THIS module (the fake object table sits
-	// in here), so the SDK has to resolve this module rather than the client exe.
-	// Falling back to the host module would silently produce offsets that point
-	// into unrelated memory the moment the SDK is linked.
+	// The generated SDK's 'uintptr_t InSDKUtils::GetImageBase()' body. Every
+	// offset baked into Off::InSDK is an RVA inside the game EXE, so the SDK must
+	// resolve the host executable's base, not the dumper DLL's module base.
 	const char* GetImageBaseBody()
 	{
-		static std::string Body;
-		if (!Body.empty())
-			return Body.c_str();
+		static const char* const Body =
+			"{\n\treturn reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));\n}\n";
+		return Body;
+	}
 
-		char Path[MAX_PATH] = { 0 };
-		HMODULE Self = reinterpret_cast<HMODULE>(&__ImageBase);
+	// ----------------------------------------------------------- image repair
+	// ReverseSword manual-maps our sections and wipes page 0 (MZ/NT headers read 0
+	// at SelfModule), so PE-header-driven IAT healing cannot read the import dir.
+	// Its own import resolver also misses api-ms-win-* forwarders
+	// (KERNEL32!InitOnceBeginInitialize / InitOnceComplete), leaving raw HN RVAs
+	// (e.g. 0x110614) in the IAT so the first std::call_once jumps to 0x110614.
+	// And without registering .pdata via RtlAddFunctionTable, x64 SEH / C++ unwind
+	// cannot unwind frames inside this DLL, so try/catch(...) cannot catch faults.
+	// Everything below is headerless and calls only pointers obtained through the
+	// real GetProcAddress (never our own IAT) until the IAT is repaired.
+	namespace
+	{
+		typedef FARPROC(WINAPI* FnGetProcAddress)(HMODULE, LPCSTR);
+		typedef HMODULE(WINAPI* FnGetModuleHandleW)(LPCWSTR);
+		typedef BOOL(WINAPI* FnVirtualProtect)(LPVOID, SIZE_T, DWORD, PDWORD);
+		typedef SIZE_T(WINAPI* FnVirtualQuery)(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
+		typedef BOOLEAN(NTAPI* FnRtlAddFunctionTable)(PRUNTIME_FUNCTION, DWORD, DWORD64);
 
-		if (GetModuleFileNameA(Self, Path, MAX_PATH) == 0)
+		FARPROC FindKernelExport(HMODULE Mod, const char* Want)
 		{
-			Body = "{\n\treturn reinterpret_cast<uintptr_t>(GetModuleHandle(0));\n}\n";
-			return Body.c_str();
+			BYTE* ModBase = reinterpret_cast<BYTE*>(Mod);
+			auto* Dos = reinterpret_cast<IMAGE_DOS_HEADER*>(ModBase);
+			if (Dos->e_magic != IMAGE_DOS_SIGNATURE)
+				return nullptr;
+			auto* Nt = reinterpret_cast<IMAGE_NT_HEADERS*>(ModBase + Dos->e_lfanew);
+			if (Nt->Signature != IMAGE_NT_SIGNATURE)
+				return nullptr;
+			const IMAGE_DATA_DIRECTORY& Dir = Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+			if (!Dir.VirtualAddress || Dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY))
+				return nullptr;
+			auto* Exp = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(ModBase + Dir.VirtualAddress);
+			auto* Names = reinterpret_cast<DWORD*>(ModBase + Exp->AddressOfNames);
+			auto* Ords = reinterpret_cast<WORD*>(ModBase + Exp->AddressOfNameOrdinals);
+			auto* Funcs = reinterpret_cast<DWORD*>(ModBase + Exp->AddressOfFunctions);
+			for (DWORD i = 0; i < Exp->NumberOfNames; ++i)
+			{
+				const char* Name = reinterpret_cast<const char*>(ModBase + Names[i]);
+				const char* A = Name;
+				const char* B = Want;
+				while (*A && *A == *B) { ++A; ++B; }
+				if (*A == 0 && *B == 0)
+					return reinterpret_cast<FARPROC>(ModBase + Funcs[Ords[i]]);
+			}
+			return nullptr;
 		}
 
-		const char* Name = strrchr(Path, '\\');
-		Name = Name ? Name + 1 : Path;
+		bool IsReadableProtect(DWORD P)
+		{
+			return P == PAGE_READONLY || P == PAGE_READWRITE || P == PAGE_WRITECOPY ||
+				P == PAGE_EXECUTE_READ || P == PAGE_EXECUTE_READWRITE || P == PAGE_EXECUTE_WRITECOPY;
+		}
 
-		char Buffer[MAX_PATH + 160] = { 0 };
-		sprintf_s(Buffer, "{\n\treturn reinterpret_cast<uintptr_t>(GetModuleHandleA(\"%s\"));\n}\n", Name);
-		Body = Buffer;
+		bool IsIdentChar(char C, bool First)
+		{
+			if ((C >= 'A' && C <= 'Z') || (C >= 'a' && C <= 'z') || C == '_')
+				return true;
+			if (!First)
+				return (C >= '0' && C <= '9') || C == '@' || C == '$' || C == '?';
+			return C == '?' || C == '@';
+		}
+	}
 
-		Log("[df] sdk image base = %s\n", Name);
-		return Body.c_str();
+	void HealImports(HMODULE SelfModule)
+	{
+		HMODULE Kernel32 = GetModuleHandleW(L"kernel32.dll");
+		FnGetProcAddress pGetProcAddress = Kernel32 ? reinterpret_cast<FnGetProcAddress>(FindKernelExport(Kernel32, "GetProcAddress")) : nullptr;
+		if (!pGetProcAddress || !SelfModule)
+		{
+			Log("[heal] aborted: Self=%p GPA=%p\n", SelfModule, reinterpret_cast<void*>(pGetProcAddress));
+			return;
+		}
+
+		auto pGetModuleHandleW = reinterpret_cast<FnGetModuleHandleW>(pGetProcAddress(Kernel32, "GetModuleHandleW"));
+		auto pVirtualProtect = reinterpret_cast<FnVirtualProtect>(pGetProcAddress(Kernel32, "VirtualProtect"));
+		auto pVirtualQuery = reinterpret_cast<FnVirtualQuery>(pGetProcAddress(Kernel32, "VirtualQuery"));
+
+		const uint64_t Base = reinterpret_cast<uint64_t>(SelfModule);
+		const uint64_t MaxSpan = 0x800000; // image is ~0x11D000; scan generously
+
+		// ---- 1) Register .pdata so SEH / C++ EH can unwind our frames ----------
+		int UnwindEntries = 0;
+		if (pVirtualQuery)
+		{
+			HMODULE Ntdll = pGetModuleHandleW ? pGetModuleHandleW(L"ntdll.dll") : nullptr;
+			FnRtlAddFunctionTable pRtlAddFunctionTable = Ntdll
+				? reinterpret_cast<FnRtlAddFunctionTable>(pGetProcAddress(Ntdll, "RtlAddFunctionTable"))
+				: nullptr;
+
+			auto IsRf = [](const uint32_t* R, uint32_t PrevBegin, bool HasPrev) -> bool
+			{
+				const uint32_t B = R[0], E = R[1], U = R[2];
+				if (B < 0x1000 || B >= 0x400000 || E <= B || (E - B) > 0x20000 || U < 0x1000 || U >= 0x400000)
+					return false;
+				return !HasPrev || B >= PrevBegin;
+			};
+
+			const uint32_t* BestStart = nullptr;
+			size_t BestLen = 0;
+
+			for (uint64_t Addr = Base; Addr < Base + MaxSpan; )
+			{
+				MEMORY_BASIC_INFORMATION Mbi = {};
+				if (!pVirtualQuery(reinterpret_cast<LPCVOID>(Addr), &Mbi, sizeof(Mbi)) || !Mbi.RegionSize)
+					break;
+				const uint64_t RegStart = reinterpret_cast<uint64_t>(Mbi.BaseAddress);
+				const uint64_t RegEnd = RegStart + Mbi.RegionSize;
+				Addr = RegEnd;
+
+				if (Mbi.State != MEM_COMMIT || Mbi.AllocationBase != reinterpret_cast<LPVOID>(Base) || !IsReadableProtect(Mbi.Protect))
+					continue;
+
+				const uint32_t* P = reinterpret_cast<const uint32_t*>((RegStart + 3) & ~uint64_t(3));
+				const uint32_t* End = reinterpret_cast<const uint32_t*>((RegEnd - 12) & ~uint64_t(3));
+				const uint32_t* RunStart = nullptr;
+				size_t RunLen = 0;
+				uint32_t PrevB = 0;
+
+				auto FlushRun = [&]()
+				{
+					if (RunLen > BestLen) { BestLen = RunLen; BestStart = RunStart; }
+					RunStart = nullptr; RunLen = 0;
+				};
+
+				for (; P < End; P += 3)
+				{
+					if (IsRf(P, PrevB, RunLen > 0))
+					{
+						if (!RunLen) RunStart = P;
+						++RunLen;
+						PrevB = P[0];
+					}
+					else
+					{
+						FlushRun();
+					}
+				}
+				FlushRun();
+			}
+
+			if (BestStart && BestLen >= 256 && pRtlAddFunctionTable)
+			{
+				// BestStart may sit a few entries into the table because of a strict
+				// monotonic reset; feed the verified contiguous run we found.
+				pRtlAddFunctionTable(const_cast<PRUNTIME_FUNCTION>(reinterpret_cast<const RUNTIME_FUNCTION*>(BestStart)), static_cast<DWORD>(BestLen), Base);
+				UnwindEntries = static_cast<int>(BestLen);
+			}
+		}
+
+		// ---- 2) Headerless IAT heal --------------------------------------------
+		auto GetHnName = [&](uint64_t SlotVal, uint64_t RegionStart, uint64_t RegionEnd) -> const char*
+		{
+			uint64_t HnOff = 0;
+			if (SlotVal >= 0x10000 && SlotVal < MaxSpan)
+				HnOff = SlotVal;
+			else if (SlotVal >= Base && SlotVal < Base + MaxSpan)
+				HnOff = SlotVal - Base;
+			else
+				return nullptr;
+
+			const uint64_t HnAddr = Base + HnOff;
+			if (HnAddr < RegionStart + 4096 || HnAddr + 100 >= RegionEnd)
+			{
+				// May sit in a neighbouring committed region of the same image;
+				// verify via VirtualQuery before dereferencing.
+				MEMORY_BASIC_INFORMATION Mbi = {};
+				if (!pVirtualQuery || !pVirtualQuery(reinterpret_cast<LPCVOID>(HnAddr), &Mbi, sizeof(Mbi)) ||
+					Mbi.State != MEM_COMMIT || Mbi.AllocationBase != reinterpret_cast<LPVOID>(Base) || !IsReadableProtect(Mbi.Protect))
+					return nullptr;
+				if (HnAddr + 100 >= reinterpret_cast<uint64_t>(Mbi.BaseAddress) + Mbi.RegionSize)
+					return nullptr;
+			}
+
+			const char* Name = reinterpret_cast<const char*>(HnAddr + 2);
+			if (!IsIdentChar(Name[0], true))
+				return nullptr;
+			for (int L = 1; L <= 90; ++L)
+			{
+				const char C = Name[L];
+				if (C == 0)
+					return (L >= 3 && L <= 88) ? Name : nullptr;
+				if (!IsIdentChar(C, false))
+					return nullptr;
+			}
+			return nullptr;
+		};
+
+		auto IsThunkPtr = [](uint64_t V) -> bool
+		{
+			return V >= 0x7FF000000000ULL && V < 0x800000000000ULL;
+		};
+
+		int TotalFixed = 0;
+		int TotalLeft = 0;
+		char FixedNames[768] = { 0 };
+		int FnUsed = 0;
+
+		for (uint64_t Addr = Base; pVirtualQuery && Addr < Base + MaxSpan; )
+		{
+			MEMORY_BASIC_INFORMATION Mbi = {};
+			if (!pVirtualQuery(reinterpret_cast<LPCVOID>(Addr), &Mbi, sizeof(Mbi)) || !Mbi.RegionSize)
+				break;
+			const uint64_t RegStart = reinterpret_cast<uint64_t>(Mbi.BaseAddress);
+			const uint64_t RegEnd = RegStart + Mbi.RegionSize;
+			Addr = RegEnd;
+
+			if (Mbi.State != MEM_COMMIT || Mbi.AllocationBase != reinterpret_cast<LPVOID>(Base) || !IsReadableProtect(Mbi.Protect))
+				continue;
+
+			for (uint64_t SAddr = (RegStart + 7) & ~uint64_t(7); SAddr + 8 <= RegEnd; SAddr += 8)
+			{
+				const uint64_t V = *reinterpret_cast<const uint64_t*>(SAddr);
+				if (V < 0x10000 || V >= MaxSpan)
+					continue; // already a resolved VA, or not an HN RVA
+
+				const char* Name = GetHnName(V, RegStart, RegEnd);
+				if (!Name)
+					continue;
+
+				// Require surrounding thunk-table rows that already hold real DLL
+				// function pointers (rules out OriginalFirstThunk and data noise).
+				const uint64_t WinLo = (SAddr > RegStart + 64 * 8) ? SAddr - 64 * 8 : RegStart;
+				const uint64_t WinHi = (SAddr + 64 * 8 < RegEnd) ? SAddr + 64 * 8 : RegEnd - 8;
+				int PtrNeighbors = 0;
+				for (uint64_t NAddr = WinLo; NAddr <= WinHi; NAddr += 8)
+					if (IsThunkPtr(*reinterpret_cast<const uint64_t*>(NAddr)))
+						++PtrNeighbors;
+				if (PtrNeighbors < 4)
+					continue;
+
+				// Collect module bases of neighbouring resolved imports and ask
+				// real GetProcAddress on each until this name resolves.
+				uint64_t ModBases[24] = { 0 };
+				int ModCount = 0;
+				FARPROC Proc = nullptr;
+				for (int Pass = 0; Pass < 2 && !Proc; ++Pass)
+				{
+					for (uint64_t NAddr = WinLo; NAddr <= WinHi; NAddr += 8)
+					{
+						const uint64_t P = *reinterpret_cast<const uint64_t*>(NAddr);
+						if (!IsThunkPtr(P))
+							continue;
+						MEMORY_BASIC_INFORMATION PM = {};
+						if (!pVirtualQuery(reinterpret_cast<LPCVOID>(P), &PM, sizeof(PM)) || !PM.AllocationBase)
+							continue;
+						const uint64_t AB = reinterpret_cast<uint64_t>(PM.AllocationBase);
+						if (AB == Base)
+							continue;
+
+						if (Pass == 0)
+						{
+							bool Seen = false;
+							for (int m = 0; m < ModCount; ++m)
+								if (ModBases[m] == AB) { Seen = true; break; }
+							if (!Seen && ModCount < 24)
+								ModBases[ModCount++] = AB;
+						}
+						else
+						{
+							Proc = pGetProcAddress(reinterpret_cast<HMODULE>(AB), Name);
+							if (Proc) break;
+						}
+					}
+				}
+
+				// Fallback: try common system DLLs directly.
+				if (!Proc)
+				{
+					const wchar_t* FallbackDlls[] = { L"kernel32.dll", L"ucrtbase.dll", L"msvcp140.dll", L"user32.dll", L"ntdll.dll", L"advapi32.dll" };
+					for (int f = 0; f < 6 && !Proc; ++f)
+					{
+						HMODULE H = pGetModuleHandleW ? pGetModuleHandleW(FallbackDlls[f]) : nullptr;
+						if (H)
+							Proc = pGetProcAddress(H, Name);
+					}
+				}
+
+				if (Proc)
+				{
+					DWORD OldProt = 0;
+					if (pVirtualProtect)
+						pVirtualProtect(reinterpret_cast<LPVOID>(SAddr), 8, PAGE_READWRITE, &OldProt);
+					*reinterpret_cast<ULONG_PTR*>(SAddr) = reinterpret_cast<ULONG_PTR>(Proc);
+					if (pVirtualProtect)
+						pVirtualProtect(reinterpret_cast<LPVOID>(SAddr), 8, OldProt, &OldProt);
+
+					if (TotalFixed < 6 && FnUsed < static_cast<int>(sizeof(FixedNames)) - 40)
+					{
+						FixedNames[FnUsed++] = ' ';
+						FixedNames[FnUsed++] = '[';
+						const char* C = Name;
+						while (*C && FnUsed < static_cast<int>(sizeof(FixedNames)) - 8)
+							FixedNames[FnUsed++] = *C++;
+						FixedNames[FnUsed++] = ']';
+						FixedNames[FnUsed] = 0;
+					}
+					++TotalFixed;
+				}
+				else
+				{
+					++TotalLeft;
+				}
+			}
+		}
+
+		Log("[heal] base=0x%llX pdata_reg=%d fixed=%d left=%d samples:%s\n",
+			(unsigned long long)Base, UnwindEntries, TotalFixed, TotalLeft, FixedNames);
 	}
 }
